@@ -4958,7 +4958,7 @@ static void ggml_cuda_op_prof_flush(cudaStream_t stream) {
     CUDA_CHECK(cudaStreamSynchronize(stream));
     for (const ggml_cuda_op_prof_entry & e : ggml_cuda_op_prof_pending) {
         float ms = 0.0f;
-        CUDA_CHECK(hipEventElapsedTime(&ms, e.ev0, e.ev1));
+        CUDA_CHECK(cudaEventElapsedTime(&ms, e.ev0, e.ev1));
         auto & t = ggml_cuda_op_prof_total[e.name];
         t.first += ms;
         t.second += 1;
