@@ -586,6 +586,7 @@ llama_model_loader::llama_model_loader(
 
         get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
+        llm_kv.arch_name = arch_name; // keep the file's arch spelling so aliased names (e.g. "glm5next") find their keys
 
         files.emplace_back(new llama_file(fname.c_str(), "rb", use_direct_io));
         contexts.emplace_back(ctx);
@@ -787,6 +788,7 @@ llama_model_loader::llama_model_loader(
 
         get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
+        llm_kv.arch_name = arch_name; // keep the file's arch spelling so aliased names (e.g. "glm5next") find their keys
 
         files.emplace_back(new llama_file(file));
         contexts.emplace_back(ctx);
@@ -805,6 +807,7 @@ llama_model_loader::llama_model_loader(
     } else {
         get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
+        llm_kv.arch_name = arch_name; // keep the file's arch spelling so aliased names (e.g. "glm5next") find their keys
     }
 
     n_kv      = gguf_get_n_kv(metadata);
