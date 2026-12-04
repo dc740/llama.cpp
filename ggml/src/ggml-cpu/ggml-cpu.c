@@ -1002,7 +1002,8 @@ static double ggml_numa_mirror_local_fraction(void * addr, size_t size, int node
 // "100%" from a handful of cached pages, and the rest faults in on whatever node the copy threads
 // run on - file-cache allocation follows the faulting thread, not the VMA policy, so mbind cannot
 // prevent or repair the ~50/50 split. detected via the VMA pathname in /proc/self/maps: real files
-// carry a path, anon and special mappings are empty or [bracketed]
+// carry a path, anon and special mappings are empty or [bracketed]. shared-anon mappings report
+// /dev/zero (deleted), but they have no backing file whose cache placement can drift
 static bool ggml_numa_mirror_is_file_backed(void * addr, size_t size) {
     FILE * f = fopen("/proc/self/maps", "r");
     if (f == NULL) {
@@ -1025,7 +1026,8 @@ static bool ggml_numa_mirror_is_file_backed(void * addr, size_t size) {
         while (*path == ' ' || *path == '\t') {
             ++path;
         }
-        if (*path != '\0' && *path != '\n' && *path != '[') {
+        const bool zero_dev = strncmp(path, "/dev/zero", 9) == 0 && (path[9] == '\0' || path[9] == '\n' || path[9] == ' ');
+        if (*path != '\0' && *path != '\n' && *path != '[' && !zero_dev) {
             file_backed = true;
             break;
         }
