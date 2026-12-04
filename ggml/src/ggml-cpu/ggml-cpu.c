@@ -949,17 +949,20 @@ static long long ggml_numa_mirror_node_free_bytes(int node) {
         return -1;
     }
     char line[256];
-    long long free_kb = -1, inactive_file_kb = 0;
+    long long free_kb = -1, active_file_kb = 0, inactive_file_kb = 0;
     while (fgets(line, sizeof(line), f)) {
         long long v;
         if (sscanf(line, "Node %*d MemFree: %lld kB", &v) == 1) {
             free_kb = v;
+        } else if (sscanf(line, "Node %*d Active(file): %lld kB", &v) == 1) {
+            active_file_kb = v;
         } else if (sscanf(line, "Node %*d Inactive(file): %lld kB", &v) == 1) {
             inactive_file_kb = v;
         }
     }
     fclose(f);
-    return free_kb < 0 ? -1 : (free_kb + inactive_file_kb) * 1024;
+    // active and inactive file pages are disjoint LRU entries; both are evictable under memory pressure
+    return free_kb < 0 ? -1 : (free_kb + active_file_kb + inactive_file_kb) * 1024;
 }
 
 // sample where a range's pages actually live, to avoid paying for a migration that cannot work (pinned host pages are unmovable)
@@ -1213,11 +1216,12 @@ void ggml_numa_mirror_register(struct ggml_backend_buffer * buffer, void * base,
                 base, gib, local_before * 100.0, local_after * 100.0, home, (t2 - t1) / 1e6);
     }
 
-    int n_replicas = 0, n_pinned = 0;
+    int n_replicas = 0, n_pinned = 0, n_wanted = 0;
     for (int node = 0; node < g_numa_mirror.n_nodes && node < GGML_NUMA_MAX_NODES; ++node) {
         if (node == home && !home_needs_copy) {
             continue;
         }
+        ++n_wanted;
         if (node == home && !file_backed) {
             // the home copy doubles the node's weight footprint and its anon pages are
             // unreclaimable, while the "free" count includes file cache the kernel evicts
@@ -1260,7 +1264,7 @@ void ggml_numa_mirror_register(struct ggml_backend_buffer * buffer, void * base,
     int64_t t3 = ggml_time_us();
     GGML_NUMA_MIRROR_LOG_INFO("%d replica(s) of %.1f GiB built in %.1f s (%d pinned)\n", n_replicas, gib, (t3 - t2) / 1e6, n_pinned);
 
-    if (n_replicas > 0) {
+    if (n_replicas == n_wanted) {
         g_numa_mirror.bytes_mirrored += size;
     } else {
         g_numa_mirror.bytes_skipped += size;
@@ -1331,16 +1335,17 @@ void ggml_numa_mirror_scan_graph(const struct ggml_cgraph * cgraph) {
                 ggml_backend_buffer_get_size(src0->buffer));
     }
 
-    // one-shot coverage report: below ~50% the node-0 bind cost outweighs the replicas
+    // one-shot coverage report; degraded replication must be visible at default verbosity
     if (!g_numa_mirror.reported) {
         const size_t mirrored = g_numa_mirror.bytes_mirrored;
         const size_t skipped  = g_numa_mirror.bytes_skipped;
         if (mirrored + skipped > 0) {
             const double pct = 100.0 * mirrored / (double)(mirrored + skipped);
-            GGML_NUMA_MIRROR_LOG_INFO("coverage: %.1f GiB mirrored, %.1f GiB not (%.0f%% of registered weight buffers)\n",
+            GGML_NUMA_MIRROR_LOG_INFO("coverage: %.1f GiB fully mirrored, %.1f GiB not fully mirrored (%.0f%% of registered weight buffers)\n",
                     mirrored / (1024.0*1024.0*1024.0), skipped / (1024.0*1024.0*1024.0), pct);
-            if (pct < 50.0) {
-                GGML_NUMA_MIRROR_LOG_WARN("below 50%% coverage the mirror is likely a net loss\n");
+            if (skipped > 0) {
+                GGML_NUMA_MIRROR_LOG_WARN("replication incomplete for %.1f GiB of weight buffers - at least one node has no local replica; mirror performance is degraded\n",
+                        skipped / (1024.0*1024.0*1024.0));
             }
             g_numa_mirror.reported = 1;
         }
