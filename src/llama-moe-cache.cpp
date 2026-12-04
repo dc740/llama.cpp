@@ -2539,7 +2539,7 @@ struct llama_moe_cache::impl {
                 if (!g.host) {
                     read_upload(w, fills[i].expert*expert_size, bank, fills[i].slot*expert_size, n*expert_size);
                 } else {
-                    const uint8_t * src = (const uint8_t *) w->data + fills[i].expert*expert_size;
+                    const uint8_t * src = (const uint8_t *) ggml_sched_upload_src((const uint8_t *) w->data + fills[i].expert*expert_size, backend);
                     if (use_reader) {
                         uploads.push_back({ bank, fills[i].slot*expert_size, src, n*expert_size });
                     } else {
