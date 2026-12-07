@@ -1,3 +1,20 @@
+<!-- llama-gfx906-fork-branch-doc:start -->
+# llama.cpp gfx906/NUMA fork - branch `fa-mla-576`
+
+**Purpose.** Corrected flash-attention dispatch for absorbed-MLA head sizes 576/512 when the KV length is not aligned to the optimized kernel padding constraint.
+
+**Status.** Merged into `dev-master` in rebased form as `57baf248e` plus `86e92c705`. Use `dev-master`; this branch is a frozen two-commit fix snapshot.
+
+## What this branch changes
+
+The first patch routes eligible MLA operations to the bounds-checked tile kernel instead of falling back to CPU merely because `K->ne[1]` is not a multiple of `FATTN_KQ_STRIDE`.
+
+The follow-up fixes a dispatch bug in that first version: the tile kernel instantiates the 576/512 MLA path only for the GQA-optimized shape class (mask present, no bias, aligned KV, and a GQA ratio divisible by 4). The final gate uses the same predicate as the launcher, so unsupported shapes return no kernel and fall back instead of aborting in `launch_fattn_tile_switch_ncols2`.
+
+The fork measurements recorded in `dev-master` describe this as fixing a roughly 13% throughput regression on absorbed-MLA shapes where `-fa` had been slower than disabling flash attention.
+
+<!-- llama-gfx906-fork-branch-doc:end -->
+
 # llama.cpp
 
 ![llama](https://raw.githubusercontent.com/ggml-org/llama.brand/refs/heads/master/cover/llama-cpp/cover-llama-cpp-dark.svg)
