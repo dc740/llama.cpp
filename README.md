@@ -1,3 +1,14 @@
+<!-- llama-gfx906-fork-branch-doc:start -->
+# llama.cpp gfx906/NUMA fork - branch `master`
+
+**Purpose.** Stock upstream baseline snapshot.
+
+**Status.** Not the fork integration branch. Apart from a repository-hygiene `.gitignore` commit, this is upstream llama.cpp at the `b11881` era and contains none of the fork's NUMA, K3, or gfx906 work.
+
+Use this branch only as a comparison or bisect baseline against stock behavior. Build `dev-master` for the optimized fork. The remote default HEAD may point at `master` for upstream-compatibility reasons; that does not make it the recommended deployment branch.
+
+<!-- llama-gfx906-fork-branch-doc:end -->
+
 # llama.cpp
 
 ![llama](https://raw.githubusercontent.com/ggml-org/llama.brand/refs/heads/master/cover/llama-cpp/cover-llama-cpp-dark.svg)
