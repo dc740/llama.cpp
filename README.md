@@ -1,3 +1,16 @@
+<!-- llama-gfx906-fork-branch-doc:start -->
+# llama.cpp gfx906/NUMA fork - branch `fix-iq4nl-vdr`
+
+**Purpose.** Small correctness-maintenance fix in the CUDA quantized vec_dot kernels.
+
+**Status.** Merged into `dev-master` as `725cae111`.
+
+`vec_dot_iq4_nl_q8_1` used `VDR_Q4_0_Q8_1_MMVQ` as its loop bound. The values happened to match, but the IQ4_NL kernel should not silently change coverage if the Q4_0 constant is ever tuned. The fix uses `VDR_IQ4_NL_Q8_1_MMVQ`, which is the constant that describes this kernel's actual block coverage.
+
+This is not a performance branch and has no independent deployment use; it is one hardening patch already present in `dev-master`.
+
+<!-- llama-gfx906-fork-branch-doc:end -->
+
 # llama.cpp fork - dc740
 
 | branch | functionality |
