@@ -1,3 +1,18 @@
+<!-- llama-gfx906-fork-branch-doc:start -->
+# llama.cpp gfx906/NUMA fork - branch `fix-mirror-bind`
+
+**Purpose.** Make the NUMA mirror's home-node copy deterministic when the kernel cannot verify or relocate the primary pages.
+
+**Status.** Merged into `dev-master` as `31daeef46`, then refined by later unbranched mirror fixes. This branch is a historical step, not the final mirror implementation.
+
+## What this branch changes
+
+File page-cache pages cannot be relocated once cached on the wrong NUMA node. Kernel readahead, parallel fault-in, and NUMA balancing can scatter a file-mapped model roughly evenly across nodes even when the process has a VMA or task memory policy. The patch therefore builds a bound anonymous copy on the home node when the `move_pages` probe fails or placement cannot be verified, because an anonymous `mbind` copy is the placement userspace can control.
+
+The copy doubles the home node's weight footprint in the worst case, so this branch was followed by the cap in `fix-mirror-bind-cap` and later by the file-backed-primary logic on `dev-master`.
+
+<!-- llama-gfx906-fork-branch-doc:end -->
+
 # llama.cpp fork - dc740
 
 | branch | functionality |
