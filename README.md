@@ -1,3 +1,18 @@
+<!-- llama-gfx906-fork-branch-doc:start -->
+# llama.cpp gfx906/NUMA fork - branch `k3-iq1-types`
+
+**Purpose.** Original loader and CPU type support for the unsloth `IQ1_XS`, `IQ1_XXS`, and `IQ1_XXXS` quantization formats used by Kimi-K3 UD GGUFs.
+
+**Status.** Historical. The same type support was ported into `dev-master`; use `dev-master` for the maintained implementation.
+
+## What this branch changes
+
+The branch adds the three type ids (64-66), block layouts, grid tables, dequantization, scalar vec_dot, traits, and model-loader/quantizer recognition needed to load those GGUFs. It is CPU-only and deliberately correctness-first: there is no SIMD fast path in this branch itself.
+
+`k3-iq1-avx2` is the next lineage step, and `k3-iqk-port` contains the later VNNI plus tiled-matmul performance work.
+
+<!-- llama-gfx906-fork-branch-doc:end -->
+
 # llama.cpp
 
 ![llama](https://raw.githubusercontent.com/ggml-org/llama.brand/refs/heads/master/cover/llama-cpp/cover-llama-cpp-dark.svg)
