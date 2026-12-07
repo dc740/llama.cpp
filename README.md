@@ -1,3 +1,20 @@
+<!-- llama-gfx906-fork-branch-doc:start -->
+# llama.cpp gfx906/NUMA fork - branch `gfx906-mmvq`
+
+**Purpose.** Tune quantized matvec and MoE expert launch shapes for gfx906.
+
+**Status.** Merged into `dev-master` as `ba53b299b`.
+
+## What this branch changes
+
+- Uses wider blocks and four rows for the ncols1 Q4_K/Q5_K/Q6_K GCN configurations.
+- Uses four rows per block for MoE expert matvec on VEGA20-class parts.
+- Adds backend-op coverage for the affected shapes.
+
+The commit message records a 3.7% whole-model decode-throughput improvement on Qwen27B. It also warns that some GCN-table changes are not restricted to gfx906 and can affect CDNA parts, where they were not verified.
+
+<!-- llama-gfx906-fork-branch-doc:end -->
+
 # llama.cpp fork - dc740
 
 | branch | functionality |
