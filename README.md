@@ -1,3 +1,16 @@
+<!-- llama-gfx906-fork-branch-doc:start -->
+# llama.cpp gfx906/NUMA fork - branch `gfx906-moe-n1`
+
+**Purpose.** Add a packed batch-1 MoE expert matvec kernel for gfx906 decode.
+
+**Status.** Merged into `dev-master` as `7ed5de220`.
+
+`mul_mat_vec_q_moe_n1` handles the `ncols_dst == 1` decode case by packing whole rows per warp pass instead of using the generic expert matvec launch shape. The commit message records a 30-42% op-level time reduction on the target Qwen35B expert shapes and a 14.5% whole-model decode-throughput improvement.
+
+This is a decode-path optimization. It does not replace the batched/prefill MoE path, and it is specific to the gfx906 launch and memory behavior measured in this fork.
+
+<!-- llama-gfx906-fork-branch-doc:end -->
+
 # llama.cpp fork - dc740
 
 | branch | functionality |
