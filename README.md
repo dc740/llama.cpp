@@ -1,3 +1,18 @@
+<!-- llama-gfx906-fork-branch-doc:start -->
+# llama.cpp gfx906/NUMA fork - branch `k3-iq1-avx2`
+
+**Purpose.** Original x86 SIMD vec_dot implementation for the three unsloth IQ1 formats used by Kimi-K3 UD quants.
+
+**Status.** Historical and superseded by the later `k3-iqk-port` implementation. Its type support and SIMD work were carried into `dev-master` in ported/rebased form.
+
+## What this branch changes
+
+Stacked on `k3-iq1-types`, this branch adds AVX2/BMI2 vec_dot kernels for `IQ1_XS`, `IQ1_XXS`, and `IQ1_XXXS`. The implementation uses `pdep`-packed index decode, grid lookup, SIMD multiply/add, and per-subblock scale/delta accumulation, adapted from the existing `iq1_s` kernel shape. The original commit reports bit-exact agreement with the generic scalar path on random blocks.
+
+Use `dev-master` rather than this branch: `k3-iqk-port` adds the newer VNNI and tiled-matmul integration that produced the measured Kimi-K3 serving improvement.
+
+<!-- llama-gfx906-fork-branch-doc:end -->
+
 # llama.cpp
 
 ![llama](https://raw.githubusercontent.com/ggml-org/llama.brand/refs/heads/master/cover/llama-cpp/cover-llama-cpp-dark.svg)
