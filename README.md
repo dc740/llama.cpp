@@ -1,3 +1,18 @@
+<!-- llama-gfx906-fork-branch-doc:start -->
+# llama.cpp gfx906/NUMA fork - branch `fix-mirror-bind-cap`
+
+**Purpose.** Bound the memory cost of anonymous home copies created by the NUMA mirror fallback.
+
+**Status.** Merged into `dev-master` as `bbf6c6bf9`, then narrowed by the later file-backed exemption. Use `dev-master` for the final behavior.
+
+## What this branch changes
+
+The unbounded home-copy fallback can double a node's weight footprint. For 400+ GiB models those unreclaimable anonymous pages can evict the model's own file cache and cost more performance than the remote reads they avoid. This patch caps cumulative home anonymous copies at 40% of the home node's free plus reclaimable memory; beyond that, the home replica remains the primary mapping.
+
+Later measurements showed that the ratio is self-limiting for file-backed primaries because each new anonymous page shrinks the same free+reclaimable denominator. `dev-master` therefore exempts file-backed primaries from this cap while keeping it for unprobeable anonymous primaries.
+
+<!-- llama-gfx906-fork-branch-doc:end -->
+
 # llama.cpp fork - dc740
 
 | branch | functionality |
