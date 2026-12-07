@@ -1,3 +1,18 @@
+<!-- llama-gfx906-fork-branch-doc:start -->
+# llama.cpp gfx906/NUMA fork - branch `gfx906-opprof`
+
+**Purpose.** Add the environment-gated per-op GPU profiler used to guide the gfx906 kernel work.
+
+**Status.** Merged into `dev-master` as `4ae477b02`; a later `dev-master` commit fixes the HIP event-timing build compatibility.
+
+## What this branch changes
+
+Setting `GGML_GFX906_OP_PROF=1` wraps graph-node dispatch in stream events, synchronizes and aggregates elapsed GPU time per node name, and prints a sorted table at process exit. Fused nodes are reported separately so fusion decisions can be evaluated.
+
+This is diagnostic infrastructure, not a user-facing optimization. It serializes part of the execution for measurement, is skipped for CUDA-graph capture, and should not be enabled in production runs.
+
+<!-- llama-gfx906-fork-branch-doc:end -->
+
 # llama.cpp fork - dc740
 
 | branch | functionality |
