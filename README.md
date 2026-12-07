@@ -1,3 +1,22 @@
+<!-- llama-gfx906-fork-branch-doc:start -->
+# llama.cpp gfx906/NUMA fork - branch `fa2-gfx906-d256`
+
+**Purpose.** Experimental head-dimension-256 variants of the gfx906 flash-attention kernels.
+
+**Status.** Merged into `dev-master` as `738ee7459`, but disabled by default. This is a development branch, not a recommended performance setting.
+
+## What this branch changes
+
+- Extends the pair-kernel design to D256 with eight lanes per Q row.
+- Adds a separate lane-per-key D256 variant.
+- Adds q8_0-native K/V tile loaders for experimental shapes.
+- Adds the `GGML_GFX906_D256` opt-in switch for custom D256 dispatch.
+- Adds the separate `GGML_GFX906_TILE_Q8` development switch for direct q8 dequantization during tile loads.
+
+Correctness tests pass, but the measured Qwen D256 model shapes regress relative to the stock path. The tile q8 loader was also measured slower than the fp16 shadow-copy path because every Q tile re-dequantizes the same KV. That is why `dev-master` keeps these paths behind environment gates and leaves stock D256 dispatch as the default.
+
+<!-- llama-gfx906-fork-branch-doc:end -->
+
 # llama.cpp fork - dc740
 
 | branch | functionality |
