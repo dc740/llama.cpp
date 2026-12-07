@@ -1,3 +1,22 @@
+<!-- llama-gfx906-fork-branch-doc:start -->
+# llama.cpp gfx906/NUMA fork - branch `dev-all`
+
+**Purpose.** First integration snapshot for the fork's early development line.
+
+**Status.** Abandoned and superseded by `dev-master`. Do not build this branch for the current NUMA mirror, K3, or gfx906 kernel work.
+
+## What this branch actually contains
+
+- The original NUMA mirror series through `25bf7118e` on an old upstream base.
+- The first MLA flash-attention dispatch patch, `01d1a6471`.
+- An early README section describing the intended branch collection.
+
+The README in this snapshot says that K3 IQ1 and FA2 gfx906 work are combined here, but the actual tree does not contain those commits: there is no IQ1 type support and no `fattn-gfx906.cuh`. The MLA patch is also the uncorrected first version; it lacks the later dispatch-gate fix that prevents unsupported tile-kernel shapes from aborting.
+
+Use `dev-master` for the integrated implementation. This branch is useful only as archaeology showing how the integration line started.
+
+<!-- llama-gfx906-fork-branch-doc:end -->
+
 # llama.cpp
 
 ![llama](https://raw.githubusercontent.com/ggml-org/llama.brand/refs/heads/master/cover/llama-cpp/cover-llama-cpp-dark.svg)
