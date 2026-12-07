@@ -1,3 +1,16 @@
+<!-- llama-gfx906-fork-branch-doc:start -->
+# llama.cpp gfx906/NUMA fork - branch `fix-numa-mirror-tiled`
+
+**Purpose.** Make upstream tiled CPU matmul participate in NUMA weight mirroring.
+
+**Status.** Merged into `dev-master` as `209201258`.
+
+The tiled `mul_mat` and `mul_mat_id` implementations read `src0->data` directly. That bypasses the mirror remap and silently defeats `--numa mirror` for every op taken over by the tiled path. The fix is only two lines: use the remapped per-node weight pointer in those loops.
+
+The commit message records a measured 25% decode-throughput loss on the GLM-5.3 CPU-expert configuration when this remap was missing.
+
+<!-- llama-gfx906-fork-branch-doc:end -->
+
 # llama.cpp fork - dc740
 
 | branch | functionality |
