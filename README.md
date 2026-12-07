@@ -1,3 +1,21 @@
+<!-- llama-gfx906-fork-branch-doc:start -->
+# llama.cpp gfx906/NUMA fork - branch `numa-mirror-v2`
+
+**Purpose.** Port the original NUMA weight mirror onto the newer upstream scheduler/copy architecture.
+
+**Status.** Merged into `dev-master` in rebased form. This branch is a historical port checkpoint and lacks the later placement and accounting fixes.
+
+## What this branch changes
+
+- Adapts expert-upload remapping to upstream `sched_copy_experts` through the public `ggml_sched_upload_src` hook.
+- Keeps buffer-free notification so replicas are dropped with their owning backend buffer.
+- Preserves upstream `use_ref` and tiled MoE behavior while routing source weights through the mirror remap.
+- Raises `GGML_NUMA_MIRROR_MAX_BUFS` from 16 to 1024 because Kimi-K3 uses hundreds of large expert-shard buffers.
+
+This is the branch where the mirror stopped being only an old-tree experiment and became compatible with the scheduler architecture used by the fork. `dev-master` is still the deployable branch because it contains the later file-backed home-copy, cap-exemption, replica-pinning, tiled-matmul, and degraded-mode fixes.
+
+<!-- llama-gfx906-fork-branch-doc:end -->
+
 # llama.cpp
 
 ![llama](https://raw.githubusercontent.com/ggml-org/llama.brand/refs/heads/master/cover/llama-cpp/cover-llama-cpp-dark.svg)
