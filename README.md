@@ -1,3 +1,18 @@
+<!-- llama-gfx906-fork-branch-doc:start -->
+# llama.cpp gfx906/NUMA fork - branch `fa-mla-gfx906`
+
+**Purpose.** First attempt at MLA 576/512 flash-attention dispatch for gfx906-era tile kernels.
+
+**Status.** Abandoned and superseded by `fa-mla-576`; the corrected form is in `dev-master`. This branch is kept only to preserve the development lineage.
+
+## Why not to use it
+
+This branch contains only the initial patch `01d1a6471`. That patch correctly observed that the GQA optimization predicate almost never holds for MLA decode and routed those operations to the tile kernel. However, it did not gate the tile-kernel choice on all shape requirements enforced by the tile launcher. Shapes outside the implemented instantiation set could abort rather than fall back.
+
+`fa-mla-576` adds the missing gate. `dev-master` contains the corrected rebased version and is the branch to build.
+
+<!-- llama-gfx906-fork-branch-doc:end -->
+
 # llama.cpp
 
 ![llama](https://raw.githubusercontent.com/ggml-org/llama.brand/refs/heads/master/cover/llama-cpp/cover-llama-cpp-dark.svg)
