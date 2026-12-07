@@ -1,3 +1,25 @@
+<!-- llama-gfx906-fork-branch-doc:start -->
+# llama.cpp gfx906/NUMA fork - branch `upstream-mirror-port`
+
+**Purpose.** Clean linear forward-port of the fork's CPU-side work onto a newer upstream master.
+
+**Status.** Unmerged port/review lane, not a replacement for `dev-master`. The branch is seven commits ahead of upstream master at `72a780e6a` and is based on a much newer upstream tree than `dev-master`.
+
+## Commit series
+
+1. `68fa6cf7f` - NUMA weight mirroring, including scheduler upload-source remapping, buffer lifetime handling, replica allocation/copy, mirror-aware CPU matmul paths, and replica pinning hooks.
+2. `2539a9f91` - unsloth `IQ1_XS`/`IQ1_XXS`/`IQ1_XXXS` type definitions and scalar CPU support.
+3. `8411e11c8` - x86 SIMD kernels for those IQ1 types.
+4. `d4b43f335` - tiled CPU matmul support for those types.
+5. `dcfc698ef` - accept the `glm5next` architecture spelling used by unsloth GLM-5.3-Flash GGUFs while preserving file-declared metadata prefixes.
+6. `838f8c910` - count active file pages as reclaimable in mirror memory accounting and warn clearly when replication is incomplete.
+7. `90cc80e80` - classify shared anonymous `/dev/zero` mappings correctly instead of treating them as file-backed primaries.
+
+## Scope and limitations
+
+This branch does not contain the gfx906 flash-attention, matvec, MoE, GDN, or MMQ-tuning kernel stack. It is the CPU/NUMA/model-compatibility portion of the fork in a form that is easier to compare with current upstream. NUMA mirroring remains Linux-only and memory-hungry. Use `dev-master` for the validated gfx906 serving branch; use this branch for rebase review and upstream-facing inspection.
+
+<!-- llama-gfx906-fork-branch-doc:end -->
 # llama.cpp
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
