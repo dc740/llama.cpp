@@ -1,3 +1,18 @@
+<!-- llama-gfx906-fork-branch-doc:start -->
+# llama.cpp gfx906/NUMA fork - branch `gfx906-mirror-replica-pin`
+
+**Purpose.** Make NUMA-mirror replica pages eligible for fast pinned-host DMA expert uploads.
+
+**Status.** Merged into `dev-master` as `8dcdafd87`.
+
+## What this branch changes
+
+The GPU backend's host-registration path normally covers only the primary weight allocation. With `--numa mirror`, expert uploads are sourced from per-node replicas, which remained ordinary pageable memory. This branch adds a CPU registration hook so the backend can pin each replica after it is built and unpin it before the mapping is released.
+
+The commit message is deliberately honest about validation: a 35B A/B was unchanged because only about 0.5 GiB crossed the 1 GiB mirror threshold in that model configuration. The hook is aimed at the GLM/Kimi-K3 regime where hundreds of GiB of replicas feed CPU-expert uploads.
+
+<!-- llama-gfx906-fork-branch-doc:end -->
+
 # llama.cpp fork - dc740
 
 | branch | functionality |
