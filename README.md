@@ -1,3 +1,22 @@
+<!-- llama-gfx906-fork-branch-doc:start -->
+# llama.cpp gfx906/NUMA fork - branch `numa-mirror`
+
+**Purpose.** Original proof-of-concept implementation of NUMA weight mirroring.
+
+**Status.** Merged into `dev-master` in substance, but frozen on an old upstream base and missing all later mirror correctness and memory-placement fixes. Do not deploy this branch directly.
+
+## What this branch changes
+
+- Adds the `--numa mirror` strategy and per-NUMA-node replicas for large host weight buffers.
+- Picks the mirror home node from GPU PCIe NUMA locality.
+- Installs a preferred home-node memory policy automatically.
+- Handles `move_pages` probe failure and worker memory-policy reset.
+- Adds buffer registry lifecycle and synchronization fixes.
+
+The core idea is simple: host-resident weights should be read from memory attached to the same NUMA node as the worker thread or destination GPU, rather than crossing the inter-socket link on every decode step. The implementation here is only the first version. `numa-mirror-v2` ports it forward, and `dev-master` adds the file-backed home-copy logic, cap policy, tiled-matmul remap, replica pinning, once-per-thread affinity, memory accounting, and shared-anon classification fixes.
+
+<!-- llama-gfx906-fork-branch-doc:end -->
+
 # llama.cpp
 
 ![llama](https://raw.githubusercontent.com/ggml-org/llama.brand/refs/heads/master/cover/llama-cpp/cover-llama-cpp-dark.svg)
