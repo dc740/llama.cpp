@@ -1,3 +1,20 @@
+<!-- llama-gfx906-fork-branch-doc:start -->
+# llama.cpp gfx906/NUMA fork - branch `fix-mmq-tiling-revert`
+
+**Purpose.** Revert the upstream fused gate/up MMQ change that regressed gfx906 prompt processing.
+
+**Status.** Merged into `dev-master` as `b16ab6235`.
+
+## What this branch changes
+
+Upstream `#29948` fused FFN gate/up matmuls and GLU in MMQ with interleaved rows. That fusion also rewrote the shared plain MMQ tiling so column tiles run innermost. gfx906 does not benefit from the fusion path for the measured types, but it pays the slower tiling on every large-batch matmul.
+
+The commit message records GLM-5.3 prompt throughput dropping by about 25-30%, with a same-tree revert A/B moving pp from 10.47 to 15.01 t/s. The branch reverts the upstream fused path to restore the tiling gfx906 needs.
+
+This is a deliberate divergence from upstream and has a maintenance cost when upstream MMQ changes are rebased. It is kept because the measured gfx906 regression is large.
+
+<!-- llama-gfx906-fork-branch-doc:end -->
+
 # llama.cpp fork - dc740
 
 | branch | functionality |
