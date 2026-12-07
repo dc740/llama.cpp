@@ -1,3 +1,27 @@
+<!-- llama-gfx906-fork-branch-doc:start -->
+# llama.cpp gfx906/NUMA fork - branch `fa2-gfx906`
+
+**Purpose.** First integration of the custom FA2-style flash-attention kernel for AMD gfx906.
+
+**Status.** Merged into `dev-master` as `1d12e7e72`. The topic branch is frozen at the first implementation; `dev-master` adds native q8_0 K/V handling, D256 experiments, and later fixes.
+
+## What this branch changes
+
+- Adds `ggml/src/ggml-cuda/fattn-gfx906.cuh` and dispatches eligible gfx906 shapes to it.
+- Implements a pair kernel for head dimensions 64 and 128: four lanes share one Q row, K/V tiles are staged in LDS as padded half2 rows, QK uses `v_dot2_f32_f16`, and PV uses packed fp16 FMA folded into fp32 accumulators.
+- Implements a lane-per-key kernel for head dimension 512.
+- Uses online softmax and never materializes the full SxS attention matrix.
+- Integrates with the existing `launch_fattn` machinery: fp16 K/V conversion, mask KV-max scan, sinks, logit softcap, ALiBi, GQA head packing, and parallel-block combine.
+- Falls through to the stock implementation for non-gfx906 devices, unsupported head dimensions, or strides that do not meet the 16-byte alignment requirement.
+
+The commit reports `test-backend-ops ... FLASH_ATTN_EXT` as 4040/4040 passing on a gfx906 test GPU.
+
+## Limitations
+
+This first snapshot converts quantized K/V to fp16; native q8_0 input arrived later. It is architecture-specific and is not a general replacement for the stock attention paths.
+
+<!-- llama-gfx906-fork-branch-doc:end -->
+
 # llama.cpp
 
 ![llama](https://raw.githubusercontent.com/ggml-org/llama.brand/refs/heads/master/cover/llama-cpp/cover-llama-cpp-dark.svg)
