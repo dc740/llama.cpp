@@ -1,3 +1,18 @@
+<!-- llama-gfx906-fork-branch-doc:start -->
+# llama.cpp gfx906/NUMA fork - branch `gfx906-gdn-state`
+
+**Purpose.** Remove the per-layer recurrent-state `GET_ROWS` from single-sequence gated-delta-net decode.
+
+**Status.** The feature is merged into `dev-master` as `92458bb2b`, but the exact topic-branch implementation had a tensor-lifetime bug that was fixed later directly on `dev-master`. Build `dev-master`, not this branch.
+
+## What this branch changes
+
+The kernel receives the recurrent-state slot ids and reads the selected state row in-kernel instead of requiring a separate single-row gather before `GATED_DELTA_NET`. The commit message records elimination of about 1.7 ms/token on Qwen3.6-35B and whole-model decode gains of 4.3% on Qwen27B and 8.0% on Qwen35B.
+
+The later `dev-master` fix pins the ids tensor as a kernel source so the allocator cannot reuse its storage before execution, clamps invalid row indices, and handles the related conv-state fusion lifetime case. Without that fix, prompt evaluation beyond a few hundred tokens could read freed memory and fault.
+
+<!-- llama-gfx906-fork-branch-doc:end -->
+
 # llama.cpp fork - dc740
 
 | branch | functionality |
