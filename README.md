@@ -1,3 +1,16 @@
+<!-- llama-gfx906-fork-branch-doc:start -->
+# llama.cpp gfx906/NUMA fork - branch `gfx906-vec-d256`
+
+**Purpose.** Reduce the serial dependency chain in stock vector flash attention for head dimension 256 on gfx906.
+
+**Status.** Merged into `dev-master` as `6b078c5d2`.
+
+The stock vector kernel normally uses four lanes per KQ dot. On gfx906 and D256 this branch uses eight lanes, halving each lane's dp4a chain and shortening the serial KQ phase. The fork README records small but positive whole-model gains of about 0.6-1.5% decode throughput.
+
+This is not the experimental custom D256 kernel from `fa2-gfx906-d256`; it is a small change to the stock vector-attention path and is enabled without an environment opt-in.
+
+<!-- llama-gfx906-fork-branch-doc:end -->
+
 # llama.cpp fork - dc740
 
 | branch | functionality |
