@@ -1,3 +1,22 @@
+<!-- llama-gfx906-fork-branch-doc:start -->
+# llama.cpp gfx906/NUMA fork - branch `k3-iqk-port`
+
+**Purpose.** Performance port for the unsloth IQ1 Kimi-K3 formats: x86 VNNI vec_dot plus tiled CPU matmul integration.
+
+**Status.** Merged into `dev-master`; the topic tip `08a7030e4` is the merged implementation. Use `dev-master` for the complete stack.
+
+## What this branch changes
+
+- Adds VNNI versions of the IQ1 vec_dot kernels in `ggml/src/ggml-cpu/arch/x86/quants.c`.
+- Adds tiled matmul support for the same types in `ggml/src/ggml-cpu/tiled/tiled.cpp`.
+- Builds on the earlier scalar type support and AVX2/BMI2 lineage rather than replacing the format definitions.
+
+The `dev-master` measurements credit this port with a 24-28% Kimi-K3 aggregate decode-throughput improvement over the pre-port build in the CPU-expert NUMA-mirror configuration.
+
+This branch does not make Kimi-K3 GPU-resident. Most routed experts still execute from host memory in the target serving recipe, so NUMA-local weight placement remains essential.
+
+<!-- llama-gfx906-fork-branch-doc:end -->
+
 # llama.cpp fork - dc740
 
 | branch | functionality |
