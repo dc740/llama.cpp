@@ -1,3 +1,18 @@
+<!-- llama-gfx906-fork-branch-doc:start -->
+# llama.cpp gfx906/NUMA fork - branch `gfx906-vecdot-attempt`
+
+**Purpose.** Negative-result marker for a vec_dot instruction-count optimization attempt.
+
+**Status.** Stale and effectively empty as a code branch. The current public tip has no unique vec_dot experiment patch or documentation file relative to its `dev-master` merge base; it is only the pre-experiment tree plus repository hygiene. Do not use it.
+
+## The experiment it names
+
+The historical attempt rewrote several `VDR_*_Q8_1_MMVQ` loops from two to four rows per vec_dot call. Measured compiler output did reduce issued instructions per element substantially (about 45% for Q4_K/Q5_K and 24% for Q6_K), but whole-model Qwen27B Q6_K decode regressed by roughly 13-25%. Splitting the dp4a accumulator chains made the result worse, so the patch was reverted and no functional change survived.
+
+The useful outcome was the separate latent `IQ4_NL` loop-bound bug fixed in `fix-iq4nl-vdr`. This branch name is retained as a warning that lower instruction count alone did not imply higher gfx906 throughput.
+
+<!-- llama-gfx906-fork-branch-doc:end -->
+
 # llama.cpp fork - dc740
 
 | branch | functionality |
