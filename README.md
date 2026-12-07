@@ -1,3 +1,14 @@
+<!-- llama-gfx906-fork-branch-doc:start -->
+# llama.cpp gfx906/NUMA fork - branch `fix-llama-bench-markers`
+
+**Purpose.** Remove four leftover merge-conflict marker lines from the `llama-bench` usage output.
+
+**Status.** Merged into `dev-master` as `3e57b0eda`.
+
+This is a trivial one-commit cleanup. There is no feature or performance effect. The branch exists so the fix can be inspected or cherry-picked independently, but `dev-master` is the branch to build.
+
+<!-- llama-gfx906-fork-branch-doc:end -->
+
 # llama.cpp fork - dc740
 
 | branch | functionality |
