@@ -3439,7 +3439,7 @@ ggml_tensor * llm_graph_context::build_top_k_mask(
         ggml_tensor * top_k,
                 int   il) const {
     if (cparams.fused_top_k_mask) {
-        return build_fused_top_k_mask(kq_mask, top_k, il);
+        return build_fused_top_k_mask(kq_mask, top_k, nullptr, nullptr, nullptr, nullptr, il);
     }
 
     // prepare new kq mask - starts filled with -INFINITY
