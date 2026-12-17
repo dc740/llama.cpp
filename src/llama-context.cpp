@@ -742,6 +742,14 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
             ggml_backend_dev_t device_layer = model.dev_layer(node.il);
 
             if (device_fused != device_layer) {
+                // with hybrid cpu-moe offload the hidden stream crosses devices at every layer, so the fused op cannot co-locate with every layer it serves
+                // a gpu-gpu mismatch still engages the fusion and the activation copies it adds are small; only cpu placement is a real mismatch
+                const bool is_hc = probe.op == LLM_FUSED_OP_DSV4_HC_PRE ||
+                                   probe.op == LLM_FUSED_OP_DSV4_HC_COMB ||
+                                   probe.op == LLM_FUSED_OP_DSV4_HC_POST;
+                if (is_hc && device_fused && ggml_backend_dev_type(device_fused) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                    continue;
+                }
                 LLAMA_LOG_WARN("%s: layer %d is assigned to device %s but %s "
                         "is assigned to device %s (usually due to missing support)\n",
                         func, node.il,
