@@ -1,3 +1,4 @@
+#include "common-arch.cuh"
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "common-reduce.cuh"
@@ -590,6 +591,10 @@ static bool rms_norm_f32_dispatch(
     const int n4 = ncols / 4;
     if constexpr (!std::is_void_v<T_convert>) {
         if (!vec || ncols % QK8_1 != 0 || n4 > 4096) {
+            return false;
+        }
+        if (ggml_cuda_info().devices[ggml_cuda_get_device()].cc < 700) {
+            // the q8_1 convert instantiations exceed the sm_61 register budget at launch - fall back to unfused
             return false;
         }
         if (n4 <= 32) {
