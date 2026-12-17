@@ -2092,7 +2092,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
     // the graph is no longer allocated if a context that shares the compute buffers reallocated them
-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
+    // reuse is a measured pessimization when compute buffers are shared with a draft/target context
+    const bool reuse = !graph_reuse_disable && !ctx_parent && !sched_child && ctx_children.empty();
+    if (reuse && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
