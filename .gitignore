@@ -153,4 +153,5 @@ a.out.*
 AGENTS.local.md
 /.agents/
 /.dsh/
-.pi/SYSTEM.md
+.pi/
+.aider*
