@@ -3579,7 +3579,8 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * v_mla, // TODO: remove
             float     kq_scale,
             int       il,
-        ggml_tensor * mask) const {
+        ggml_tensor * mask,
+        ggml_tensor * rows) const {
     GGML_ASSERT(v_mla == nullptr);
 
     if (inp->self_k_rot[il]) {
@@ -3625,7 +3626,9 @@ ggml_tensor * llm_graph_context::build_attn(
     }
 
     auto * kq_mask = mask ? mask : inp->self_attn_mask.raw;
-    const auto & kv_rows = inp->self_attn_mask.rows;
+    // a mask override replaces the cache mask, its rows replace the cache rows: the input rows list the cells of
+    // the input mask and pairing them with another mask would read K/V through the wrong lists
+    ggml_tensor * kv_rows = mask ? rows : inp->self_attn_mask.rows;
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));

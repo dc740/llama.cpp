@@ -2,6 +2,30 @@
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 
+// the cells of the top-k picks as one row list per token for ggml_flash_attn_ext_rows (I32),
+// or the mask of each token over its list (F16): 0 for live cells, -inf for dead picks and the padding.
+// the pick indices are the cache cells themselves, no blocks or extra cells. see ggml_compute_forward_top_k_rows.
+static ggml_tensor * build_indexer_top_k_rows(
+        ggml_context * ctx,
+         ggml_tensor * top_k,
+         ggml_tensor * score,
+             int64_t   n_kv,
+             int64_t   n_res,
+           ggml_type   type) {
+    GGML_ASSERT(type == GGML_TYPE_I32 || type == GGML_TYPE_F16);
+    GGML_ASSERT(top_k->type == GGML_TYPE_I32 && score->type == GGML_TYPE_F32);
+    GGML_ASSERT(n_kv > 0 && n_kv <= INT32_MAX);
+    GGML_ASSERT(n_res >= top_k->ne[0]);
+
+    ggml_tensor * args[] = { top_k, score, nullptr, nullptr };
+    ggml_tensor * res = ggml_custom_4d(ctx, type, n_res, top_k->ne[1], top_k->ne[2], top_k->ne[3], args, 4,
+            nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_top_k_rows"));
+    const int32_t params[2] = { (int32_t) n_kv, 1 };
+    memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], params, sizeof(params));
+
+    return res;
+}
+
 void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  hparams.f_norm_rms_eps);
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS,      hparams.f_norm_eps);
@@ -289,8 +313,9 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
     auto * q = ggml_reshape_3d(ctx0, build_lora_mm(l.wq, x), n_embd_head_k, n_head, n_tokens);
     auto * k = ggml_reshape_3d(ctx0, build_lora_mm(l.wk, x), n_embd_head_k, hparams.n_head_kv(il), n_tokens);
     auto * v = ggml_reshape_3d(ctx0, build_lora_mm(l.wv, x), n_embd_head_v, hparams.n_head_kv(il), n_tokens);
-    auto * mask = build_indexer_mask(inp, x, il);
-    return build_attn(inp->get_attn(), l.wo, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f/sqrtf(n_embd_head_k), il, mask);
+    ggml_tensor * rows = nullptr;
+    auto * mask = build_indexer_mask(inp, x, &rows, il);
+    return build_attn(inp->get_attn(), l.wo, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f/sqrtf(n_embd_head_k), il, mask, rows);
 }
 
 ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tensor * routed, int il) {
@@ -318,7 +343,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
     return ggml_add(ctx0, shared, build_lora_mm(l.ffn_latent_up, latent));
 }
 
-ggml_tensor * llama_model_nemochonk::graph::build_indexer_mask(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il) {
+ggml_tensor * llama_model_nemochonk::graph::build_indexer_mask(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, ggml_tensor ** rows, int il) {
     const auto & l = model.layers[il];
     const auto * cache = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx)->get_idx();
     const auto * attn = inp->get_attn();
@@ -348,6 +373,21 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_mask(llm_graph_input_m
     cb(scores, "indexer_score", il);
     auto * indices = ggml_top_k(ctx0, scores, hparams.indexer_top_k);
     cb(indices, "indexer_top_k", il);
+
+    // one token per sequence in a single-stream cache: every token attends to its own list of picked cells
+    if (rows && cparams.flash_attn && streams == 1 && ubatch.n_seq_tokens == 1) {
+        const int64_t n_res = GGML_PAD(hparams.indexer_top_k, 256); // row tiles of the attention kernels
+
+        *rows = build_indexer_top_k_rows(ctx0, indices, scores, cache->get_n_kv(), n_res, GGML_TYPE_I32); // [n_res, tokens]
+        cb(*rows, "indexer_rows", il);
+
+        ggml_tensor * sel = build_indexer_top_k_rows(ctx0, indices, scores, cache->get_n_kv(), n_res, GGML_TYPE_F16);
+        sel = ggml_reshape_4d(ctx0, sel, n_res, 1, 1, tokens); // one slice per token over its own list
+        cb(sel, "indexer_sel", il);
+
+        return sel;
+    }
+
     return build_top_k_mask(mask, indices, il);
 }
 
