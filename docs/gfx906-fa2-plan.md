@@ -247,8 +247,15 @@ Important current interface constraints:
   shapes and quantized K/V tile instances. The old MLA dispatch fix and the
   q8-native tile-loader experiment are therefore not needed.
 - Current upstream fusion code already contains a more general convolution
-  state fusion. The old bespoke conv-state fusion should not be re-added
-  without proving a gap.
-- The old GDN state-read fusion conflicts with the current extended GDN source
-  layout and replay inputs. It needs a redesign of the ids lifetime mechanism,
-  not a mechanical port.
+  state fusion (ggml_cuda_try_fuse_ssm_conv_state / _hist). The old bespoke
+  conv-state fusion is superseded.
+- The old GDN fused state read is also superseded: the op now takes the state
+  cache as a direct input and upstream already fuses the snapshot writeback
+  (ggml_cuda_try_gdn_cache_fusion) plus replay and prologue inputs. The ids
+  lifetime bug the old tree had to fix does not exist in this layout.
+- A fully masked query row must produce zero, not NaN. The direct single-block
+  store path of the ported kernels mirrors fattn_normalize for it; the split
+  path gets the same handling from the shared combine kernel.
+- Sparse mask compaction is an optimization the ported kernels do not use;
+  they iterate the dense mask, which is correct but can be slower for
+  n_kv_max-bounded attention shapes.
