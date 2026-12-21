@@ -81,7 +81,13 @@ static __global__ void flash_attn_ext_vec(
 #ifdef RDNA
     constexpr int nthreads_KQ_q = bias_indexed && type_K == GGML_TYPE_F8_E4M3 ? 16 : 2;
 #else
+    // gfx906: for D == 256 halving the per-lane dp4a chain (8 lanes per dot
+    // instead of 4) shortens the serial KQ phase.
+#if defined(__gfx906__)
+    constexpr int nthreads_KQ_q = type_K == GGML_TYPE_F8_E4M3 && D == 256 && ncols == 2 ? 16 : D == 256 ? 8 : 4;
+#else
     constexpr int nthreads_KQ_q = type_K == GGML_TYPE_F8_E4M3 && D == 256 && ncols == 2 ? 16 : 4;
+#endif // __gfx906__
 #endif // RDNA
     constexpr int nthreads_V_q  = (D/4 < 32 ? D/4 : 32);
 #else
