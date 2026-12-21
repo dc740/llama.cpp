@@ -7,6 +7,7 @@
 #include "fattn-mma-f16.cuh"
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
+#include "fattn-gfx906.cuh"
 #include "fattn.cuh"
 
 template <int ncols1>
@@ -778,6 +779,7 @@ enum best_fattn_kernel {
     BEST_FATTN_KERNEL_NONE    =   0,
     BEST_FATTN_KERNEL_TILE    = 200,
     BEST_FATTN_KERNEL_VEC     = 100,
+    BEST_FATTN_KERNEL_GFX906  = 300,
     BEST_FATTN_KERNEL_MMA_F16 = 400,
 };
 
@@ -970,6 +972,13 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_TILE;
     }
 
+#ifdef GGML_USE_HIP
+    // gfx906 has no usable matrix instructions; it gets its own VALU kernel.
+    if (cc == GGML_CUDA_CC_VEGA20 && ggml_cuda_fattn_gfx906_eligible(dst)) {
+        return BEST_FATTN_KERNEL_GFX906;
+    }
+#endif // GGML_USE_HIP
+
     // For small batch sizes the vector kernel may be preferable over the kernels optimized for large batch sizes:
     // 192 satisfies % 64 == 0 but has no vec instance (DKQ != DV); force it onto the MMA path.
     // the vec kernel cases with an indexed bias are selected above
@@ -1093,6 +1102,16 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
             need_f16_K = !ggml_cuda_flash_attn_ext_tile_can_use_quant(ggml_cuda_info().devices[device].cc, dst);
             need_f16_V = need_f16_K;
             break;
+        case BEST_FATTN_KERNEL_GFX906:
+#if defined(GGML_USE_HIP) && defined(FLASH_ATTN_AVAILABLE)
+            // q8_0 K/V are consumed natively by the pair kernel when possible.
+            need_f16_K = !fattn_gfx906_can_use_q8(K, K->ne[0]);
+            need_f16_V = !fattn_gfx906_can_use_q8(V, K->ne[0]);
+#else
+            need_f16_K = true;
+            need_f16_V = true;
+#endif // defined(GGML_USE_HIP) && defined(FLASH_ATTN_AVAILABLE)
+            break;
         case BEST_FATTN_KERNEL_MMA_F16:
             need_f16_K = true;
             need_f16_V = true;
@@ -1123,6 +1142,11 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         case BEST_FATTN_KERNEL_VEC:
             ggml_cuda_flash_attn_ext_vec(ctx, dst);
             break;
+#ifdef GGML_USE_HIP
+        case BEST_FATTN_KERNEL_GFX906:
+            ggml_cuda_flash_attn_ext_gfx906(ctx, dst);
+            break;
+#endif // GGML_USE_HIP
         case BEST_FATTN_KERNEL_MMA_F16:
             ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
             break;
