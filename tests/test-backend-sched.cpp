@@ -1244,6 +1244,136 @@ static test_result test_pair_user_inputs(const std::vector<ggml_backend_t> & bac
     return ok;
 }
 
+// Tests that overwriting a scheduler-allocated input cannot corrupt an async copy of an internal tensor
+// when the allocator reuses the input memory for that tensor.
+static test_result test_user_input_reuse_after_async(ggml_backend_t gpu, ggml_backend_t cpu, int64_t tensor_len,
+        int32_t sleep_us, bool parallel, bool use_device_host_buft) {
+
+    const int GPU = 0;
+    const int CPU = 1;
+
+    ggml_backend_dev_props props;
+    ggml_backend_dev_get_props(ggml_backend_get_device(gpu), &props);
+    if (!props.caps.fast_async_host_input || !props.caps.events) {
+        return skip("%s does not support fast async host inputs and events", ggml_backend_name(gpu));
+    }
+
+    const std::vector<ggml_backend_t> backends = { gpu, cpu };
+
+    const size_t graph_size = 64;
+
+    backend_consts consts(backends, tensor_len);
+
+    ggml_backend_sched_ptr sched = create_test_scheduler(backends, graph_size, use_device_host_buft, parallel);
+
+    ggml_init_params params_static = {
+        /*.mem_size   =*/ 2*ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx_static(ggml_init(params_static));
+
+    ggml_tensor * val55_cpu = ggml_new_tensor_1d(ctx_static.get(), GGML_TYPE_F32, tensor_len);
+    ggml_set_name(val55_cpu, "val55_cpu");
+
+    ggml_tensor * zero1_cpu = ggml_new_tensor_1d(ctx_static.get(), GGML_TYPE_F32, 1);
+    ggml_set_name(zero1_cpu, "zero1_cpu");
+
+    ggml_backend_buffer_ptr buf_static(ggml_backend_alloc_ctx_tensors(ctx_static.get(), cpu));
+    GGML_ASSERT(buf_static != nullptr);
+
+    std::vector<float> data(tensor_len);
+    std::fill(data.begin(), data.end(), 55.0f);
+    ggml_backend_tensor_set(val55_cpu, data.data(), 0, ggml_nbytes(val55_cpu));
+
+    const float zero = 0.0f;
+    ggml_backend_tensor_set(zero1_cpu, &zero, 0, ggml_nbytes(zero1_cpu));
+
+    ggml_init_params params_compute = {
+        /*.mem_size   =*/ (graph_size + 8)*ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx_compute(ggml_init(params_compute));
+
+    helper_graph g(ctx_compute.get(), graph_size);
+
+    ggml_tensor * in = ggml_new_tensor_1d(ctx_compute.get(), GGML_TYPE_F32, tensor_len);
+    ggml_set_name(in, "in");
+    ggml_set_input(in);
+
+    // produce a zero on the GPU before the input memory can be reused
+    ggml_tensor * gval = g.add(ggml_add(ctx_compute.get(), consts.zero[GPU], consts.zero[GPU]), GPU);
+    ggml_set_name(gval, "gval");
+
+    ggml_tensor * dummy = g.add(ggml_add(ctx_compute.get(), gval, in), GPU);
+    ggml_set_name(dummy, "dummy");
+    ggml_set_output(dummy);
+
+    // separate the quick GPU split from the sleeping one without allocating another large CPU tensor
+    ggml_tensor * sep = g.add(ggml_add(ctx_compute.get(), zero1_cpu, zero1_cpu), CPU);
+    ggml_set_name(sep, "sep");
+    ggml_set_output(sep);
+
+    ggml_tensor * seed = g.add(ggml_add(ctx_compute.get(), consts.zero[GPU], consts.one[GPU]), GPU);
+    ggml_set_name(seed, "seed");
+    ggml_tensor * delayed = g.add(ggml_sleep(ctx_compute.get(), seed, sleep_us), GPU);
+    ggml_set_name(delayed, "delayed");
+    ggml_set_output(delayed);
+
+    // the prefetch of gval lets this CPU split compute while the GPU is still sleeping
+    ggml_tensor * v55 = g.add(ggml_add(ctx_compute.get(), val55_cpu, gval), CPU);
+    ggml_set_name(v55, "v55");
+
+    ggml_tensor * out = g.add(ggml_add(ctx_compute.get(), v55, consts.one[GPU]), GPU);
+    ggml_set_name(out, "out");
+    ggml_set_output(out);
+
+    for (size_t i = 0; i < g.nodes.size(); i++) {
+        ggml_backend_t backend = backends[g.backend_id[i]];
+        if (!backend_supports_op(backend, g.nodes[i])) {
+            return skip("%s does not support %s", ggml_backend_name(backend), ggml_op_name(g.nodes[i]->op));
+        }
+    }
+
+    ggml_backend_sched_reset(sched.get());
+    for (size_t i = 0; i < g.nodes.size(); i++) {
+        ggml_backend_sched_set_tensor_backend(sched.get(), g.nodes[i], backends[g.backend_id[i]]);
+    }
+    if (!ggml_backend_sched_alloc_graph(sched.get(), g.gf)) {
+        return fail("failed to allocate the graph");
+    }
+
+    const uintptr_t in_beg = (uintptr_t) in->data;
+    const uintptr_t in_end = in_beg + ggml_nbytes(in);
+    const uintptr_t v55_beg = (uintptr_t) v55->data;
+    const uintptr_t v55_end = v55_beg + ggml_nbytes(v55);
+    if (in_beg >= v55_end || v55_beg >= in_end) {
+        return skip("input and internal tensor do not overlap (in=%p v55=%p)", in->data, v55->data);
+    }
+
+    std::fill(data.begin(), data.end(), 1.0f);
+    ggml_backend_tensor_set(in, data.data(), 0, ggml_nbytes(in));
+
+    if (ggml_backend_sched_graph_compute_async(sched.get(), g.gf) != GGML_STATUS_SUCCESS) {
+        return fail("failed to compute the graph");
+    }
+
+    std::fill(data.begin(), data.end(), 100.0f);
+    ggml_backend_tensor_set(in, data.data(), 0, ggml_nbytes(in));
+
+    ggml_backend_sched_synchronize(sched.get());
+
+    ggml_backend_tensor_get(out, data.data(), 0, ggml_nbytes(out));
+    for (int64_t i = 0; i < tensor_len; i++) {
+        if (data[i] != 56.0f) {
+            return fail("%s[%" PRId64 "] = %f, expected 56.000000 - reused input memory was read after it was overwritten", ggml_get_name(out), i, data[i]);
+        }
+    }
+
+    return TEST_OK;
+}
+
 // Tests that the user can overwrite an input as soon as ggml_backend_sched_graph_compute_async returns.
 // The same graph is computed twice without synchronizing in between:
 //   GPU: 0 + 1 -> sleep -> + in
@@ -1609,6 +1739,9 @@ int main(int argc, char ** argv) {
                         case_end(test_user_input_overwrite_after_async(backend, cpu, tensor_len, sleep_us, parallel, use_device_host_buft));
                     }
                 }
+
+                case_begin("test_user_input_reuse_after_async    %-8s parallel = %d", name_backend, parallel);
+                case_end(test_user_input_reuse_after_async(backend, cpu, 4096, 100000, parallel, use_device_host_buft));
             }
 
             log_maybe("\n");
