@@ -230,20 +230,26 @@ struct ggml_cuda_op_prof_pending_t {
 static std::vector<ggml_cuda_op_prof_pending_t> ggml_cuda_op_prof_pending;
 static std::map<ggml_cuda_op_prof_key, std::pair<double, int>> ggml_cuda_op_prof_acc;
 
+// drain after a stream sync so the event pool stays bounded over long runs
+static void ggml_cuda_op_prof_drain() {
+    for (const auto & pending : ggml_cuda_op_prof_pending) {
+        float ms = 0.0f;
+        if (cudaEventElapsedTime(&ms, pending.ev0, pending.ev1) == cudaSuccess) {
+            ggml_cuda_op_prof_acc[pending.key].first  += ms;
+            ggml_cuda_op_prof_acc[pending.key].second += 1;
+        }
+        (void) cudaEventDestroy(pending.ev0);
+        (void) cudaEventDestroy(pending.ev1);
+    }
+    ggml_cuda_op_prof_pending.clear();
+}
+
 struct ggml_cuda_op_prof_flush {
     ~ggml_cuda_op_prof_flush() {
         if (!ggml_cuda_op_prof_enabled()) {
             return;
         }
-        for (const auto & pending : ggml_cuda_op_prof_pending) {
-            float ms = 0.0f;
-            if (cudaEventElapsedTime(&ms, pending.ev0, pending.ev1) == cudaSuccess) {
-                ggml_cuda_op_prof_acc[pending.key].first  += ms;
-                ggml_cuda_op_prof_acc[pending.key].second += 1;
-            }
-            (void) cudaEventDestroy(pending.ev0);
-            (void) cudaEventDestroy(pending.ev1);
-        }
+        ggml_cuda_op_prof_drain();
         if (!ggml_cuda_op_prof_acc.empty()) {
             std::vector<std::pair<ggml_cuda_op_prof_key, std::pair<double, int>>> rows(ggml_cuda_op_prof_acc.begin(), ggml_cuda_op_prof_acc.end());
             std::sort(rows.begin(), rows.end(), [](const auto & a, const auto & b) { return a.second.first > b.second.first; });
@@ -2750,8 +2756,6 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         }
     };
 
-    std::vector<cudaEvent_t> op_prof_gc;
-
     while (!graph_evaluated_or_captured) {
         // Only perform the graph execution if CUDA graphs are not enabled, or we are capturing the graph.
         // With the use of CUDA graphs, the execution will be performed by the graph launch.
@@ -2909,7 +2913,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 cudaEvent_t prof_ev0 = nullptr;
                 cudaEvent_t prof_ev1 = nullptr;
-                const bool prof_active = ggml_cuda_op_prof_enabled() && (!use_cuda_graph || cuda_graph_update_required);
+                // events recorded into a capturing stream measure nothing, so profiling only covers eager evaluation
+                const bool prof_active = ggml_cuda_op_prof_enabled() && !use_cuda_graph;
                 if (prof_active) {
                     CUDA_CHECK(cudaEventCreateWithFlags(&prof_ev0, cudaEventDefault));
                     CUDA_CHECK(cudaEventCreateWithFlags(&prof_ev1, cudaEventDefault));
@@ -2927,8 +2932,6 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     snprintf(shape, sizeof(shape), "ne=%ldx%ldx%ldx%ld",
                              (long) node->ne[0], (long) node->ne[1], (long) node->ne[2], (long) node->ne[3]);
                     ggml_cuda_op_prof_pending.push_back({prof_ev0, prof_ev1, {ggml_op_name(node->op), node->name, shape}});
-                    op_prof_gc.push_back(prof_ev0);
-                    op_prof_gc.push_back(prof_ev1);
                 }
 
                 if (!is_concurrent_event_active) {
@@ -3052,6 +3055,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     if (ggml_cuda_op_prof_enabled() && !use_cuda_graph) {
         CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+        ggml_cuda_op_prof_drain();
     }
 
     // [TAG_CONVERT_SCRATCH]
