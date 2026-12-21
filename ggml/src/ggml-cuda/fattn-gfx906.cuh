@@ -336,7 +336,8 @@ static __global__ void flash_attn_gfx906(
 
     if (live) {
         const int64_t j_dst = ((int64_t) (sequence*int(ne01.z) + qg)*ne02 + head)*gridDim.y + blockIdx.y;
-        const float inv = gridDim.y == 1 ? 1.0f/l : 1.0f;
+        // a fully masked query has l == 0 and acc == 0; ggml-cpu returns zero for it
+        const float inv = gridDim.y == 1 ? (l == 0.0f ? 0.0f : 1.0f/l) : 1.0f;
         float4 * drow = (float4 *) (dst + j_dst*DE);
 #pragma unroll
         for (int d4 = 0; d4 < DH/4; ++d4) {
@@ -569,7 +570,7 @@ static __global__ void flash_attn_gfx906_512(
         // acc[8j..8j+7] holds dims (TN*4*j + sub*4 .. +3)*2 -> float4s at 128*j + 8*sub:
         const int64_t j_dst = ((int64_t) (sequence*int(ne01.z) + qg)*ne02 + head)*gridDim.y + blockIdx.y;
         float * drow = dst + j_dst*DE;
-        const float inv = gridDim.y == 1 ? 1.0f/l : 1.0f;
+        const float inv = gridDim.y == 1 ? (l == 0.0f ? 0.0f : 1.0f/l) : 1.0f;
 #pragma unroll
         for (int j = 0; j < DH/8; ++j) {
             float4 * t = (float4 *) (drow + 128*j + 8*sub);
@@ -957,7 +958,7 @@ static __global__ void flash_attn_gfx906_256(
         // acc[8j..8j+7] holds dims 8*TN*j + 8*sub .. +7:
         const int64_t j_dst = ((int64_t) (sequence*int(ne01.z) + qg)*ne02 + head)*gridDim.y + blockIdx.y;
         float * drow = dst + j_dst*DE;
-        const float inv = gridDim.y == 1 ? 1.0f/l : 1.0f;
+        const float inv = gridDim.y == 1 ? (l == 0.0f ? 0.0f : 1.0f/l) : 1.0f;
 #pragma unroll
         for (int j = 0; j < DH/8; ++j) {
             float4 * t = (float4 *) (drow + 8*TN*j + 8*sub);
