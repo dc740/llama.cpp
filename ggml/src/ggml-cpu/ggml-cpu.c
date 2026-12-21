@@ -2284,7 +2284,9 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     const struct mmid_row_mapping * matrix_rows,
     const size_t row_size,
     const bool src1_cont,
-    const void * wdata) {
+    const void * wdata,
+    struct ggml_tensor * dst2,
+    const char * src0_cur2) {
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
@@ -2299,6 +2301,12 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     const int64_t blck_1 = 16;
 
     float tmp[16];
+    float tmp2[16];
+
+    const size_t nb01_2 = dst2 != NULL ? dst2->src[0]->nb[1] : 0;
+    const size_t nb0_2  = dst2 != NULL ? dst2->nb[0] : 0;
+    const size_t nb1_2  = dst2 != NULL ? dst2->nb[1] : 0;
+    const size_t nb2_2  = dst2 != NULL ? dst2->nb[2] : 0;
 
     for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
         for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
@@ -2325,11 +2333,21 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
 
                 char * dst_col = (char *) dst->data + (i1*nb1 + i2*nb2);
 
-                for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ++ir0) {
-                    vec_dot(ne00, &tmp[ir0 - iir0], 0, src0_cur + ir0*nb01, 0, src1_col, 0, 1);
+                const int64_t end = MIN(iir0 + blck_0, ir0_end);
+                if (dst2 == NULL) {
+                    for (int64_t ir0 = iir0; ir0 < end; ++ir0) {
+                        vec_dot(ne00, &tmp[ir0 - iir0], 0, src0_cur + ir0*nb01, 0, src1_col, 0, 1);
+                    }
+                } else {
+                    char * dst_col2 = (char *) dst2->data + (i1*nb1_2 + i2*nb2_2);
+                    for (int64_t ir0 = iir0; ir0 < end; ++ir0) {
+                        vec_dot(ne00, &tmp[ir0 - iir0], 0, src0_cur + ir0*nb01, 0, src1_col, 0, 1);
+                        vec_dot(ne00, &tmp2[ir0 - iir0], 0, src0_cur2 + ir0*nb01_2, 0, src1_col, 0, 1);
+                    }
+                    from_float_dst(tmp2, dst_col2 + iir0*nb0_2, end - iir0);
                 }
 
-                from_float_dst(tmp, dst_col + iir0*nb0, MIN(iir0 + blck_0, ir0_end) - iir0);
+                from_float_dst(tmp, dst_col + iir0*nb0, end - iir0);
             }
         }
     }
@@ -2398,13 +2416,23 @@ static void ggml_compute_forward_mul_mat_id_scale(
     }
 }
 
-static void ggml_compute_forward_mul_mat_id(
+static void ggml_compute_forward_mul_mat_id_impl(
         const struct ggml_compute_params * params,
-              struct ggml_tensor * dst) {
+              struct ggml_tensor * dst,
+              struct ggml_tensor * dst2) {
 
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
     const struct ggml_tensor * ids = dst->src[2];
+
+    if (dst2 != NULL) {
+        GGML_ASSERT(dst2->src[1] == src1);
+        GGML_ASSERT(dst2->src[2] == ids);
+        GGML_ASSERT(dst2->src[0]->type == src0->type);
+        GGML_ASSERT(dst2->type == dst->type);
+        GGML_ASSERT(ggml_are_same_shape(dst2, dst));
+        GGML_ASSERT(ggml_are_same_shape(dst2->src[0], src0));
+    }
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
@@ -2511,6 +2539,9 @@ static void ggml_compute_forward_mul_mat_id(
 
                 if (i02 == -1) {
                     memset((char *) dst->data + id*nb1 + iid1*nb2, 0, ne0*nb0);
+                    if (dst2 != NULL) {
+                        memset((char *) dst2->data + id*dst2->nb[1] + iid1*dst2->nb[2], 0, ne0*dst2->nb[0]);
+                    }
                     continue;
                 }
 
@@ -2537,10 +2568,15 @@ static void ggml_compute_forward_mul_mat_id(
 
         // tiled takes over if profitable for this expert (see tiled.h)
         if (ggml_compute_forward_mul_mat_id_tiled(params, dst, cur_a, cne1, (const int32_t *) &MMID_MATRIX_ROW(cur_a, 0), tiled_scratch)) {
+            if (dst2 != NULL) {
+                const bool tiled2 = ggml_compute_forward_mul_mat_id_tiled(params, dst2, cur_a, cne1, (const int32_t *) &MMID_MATRIX_ROW(cur_a, 0), tiled_scratch);
+                GGML_ASSERT(tiled2);
+            }
             continue;
         }
 
         const char * src0_cur = (const char *) ggml_numa_mirror_remap(src0->data) + cur_a * nb02;
+        const char * src0_cur2 = dst2 != NULL ? (const char *) ggml_numa_mirror_remap(dst2->src[0]->data) + cur_a * dst2->src[0]->nb[2] : NULL;
         const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
 
@@ -2583,7 +2619,8 @@ static void ggml_compute_forward_mul_mat_id(
             ggml_compute_forward_mul_mat_id_one_chunk(
                 dst, src0, src1, ids, cur_a,
                 ir0_start, ir0_end, ir1_start, ir1_end,
-                src0_cur, matrix_rows, row_size, src1_cont, wdata
+                src0_cur, matrix_rows, row_size, src1_cont, wdata,
+                dst2, src0_cur2
             );
 
             if (nth >= nchunk0 * nchunk1) {
@@ -2595,6 +2632,15 @@ static void ggml_compute_forward_mul_mat_id(
     }
 
     ggml_compute_forward_mul_mat_id_scale(params, dst);
+    if (dst2 != NULL) {
+        ggml_compute_forward_mul_mat_id_scale(params, dst2);
+    }
+}
+
+static void ggml_compute_forward_mul_mat_id(
+        const struct ggml_compute_params * params,
+              struct ggml_tensor * dst) {
+    ggml_compute_forward_mul_mat_id_impl(params, dst, NULL);
 }
 
 /////////////////////////////////
@@ -3949,6 +3995,42 @@ struct ggml_cplan ggml_graph_plan(
 // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
 static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
 
+static bool ggml_cpu_can_fuse_mul_mat_id_pair(const struct ggml_tensor * node, const struct ggml_tensor * next) {
+    if (node->op != GGML_OP_MUL_MAT_ID || next->op != GGML_OP_MUL_MAT_ID) {
+        return false;
+    }
+    if (ggml_is_empty(node) || ggml_is_empty(next)) {
+        return false;
+    }
+    if (node->src[1] != next->src[1] || node->src[2] != next->src[2]) {
+        return false;
+    }
+    if (node->src[0]->type != next->src[0]->type || node->type != next->type) {
+        return false;
+    }
+    if (node->src[0]->buffer == NULL || next->src[0]->buffer == NULL ||
+        !ggml_backend_buft_is_host(node->src[0]->buffer->buft) || !ggml_backend_buft_is_host(next->src[0]->buffer->buft)) {
+        return false;
+    }
+    if (!ggml_are_same_shape(node, next) || !ggml_are_same_shape(node->src[0], next->src[0])) {
+        return false;
+    }
+    // the pair kernel is for the small-batch expert-vector path; larger batches use the tiled path
+    if (node->src[2]->ne[1] > 2) {
+        return false;
+    }
+    if (!ggml_is_contiguous(node) || !ggml_is_contiguous(next)) {
+        return false;
+    }
+    if (node->src[3] != NULL || node->src[4] != NULL || next->src[3] != NULL || next->src[4] != NULL) {
+        return false;
+    }
+    if (node->view_src != NULL || next->view_src != NULL) {
+        return false;
+    }
+    return ggml_prec_get_acc(node) == ggml_prec_get_acc(next) && ggml_prec_get_src(node, 1) == ggml_prec_get_src(next, 1);
+}
+
 static int ggml_cpu_try_fuse_ops(
         const struct ggml_cgraph * cgraph,
         const int node_n,
@@ -3960,6 +4042,14 @@ static int ggml_cpu_try_fuse_ops(
     }
 
     struct ggml_tensor * node = cgraph->nodes[node_n];
+
+    if (node_n + 1 < cgraph->n_nodes) {
+        struct ggml_tensor * next = cgraph->nodes[node_n + 1];
+        if ((next->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 && ggml_cpu_can_fuse_mul_mat_id_pair(node, next)) {
+            ggml_compute_forward_mul_mat_id_impl(params, node, next);
+            return 1;
+        }
+    }
 
     if (node->op == GGML_OP_RMS_NORM) {
         // RMS_NORM + MUL fusion
