@@ -79,9 +79,9 @@ are suitably aligned:
   fp16 path.
 - Odd or misaligned q8_0 rows fall back to the normal fp16 conversion path.
 
-`GGML_GFX906_NO_Q8` forces the conversion path. The variable is checked once
-per process; setting it to any value disables native q8_0 for the gfx906 pair
-kernel. Scratch sizing and kernel selection use the same eligibility helper.
+`GGML_GFX906_NO_Q8=1` forces the conversion path. The variable is checked once
+per process. Scratch sizing and kernel selection use the same eligibility
+helper.
 
 Historical op-level measurements at kv=7680, nh=8, gqa=8, with a mask:
 

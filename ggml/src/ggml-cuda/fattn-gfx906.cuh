@@ -976,8 +976,13 @@ static __global__ void flash_attn_gfx906_256(
 // The pair kernel consumes q8_0 K/V natively; the D == 512 kernel and rows
 // whose strides break the 2B-aligned ushort loads keep the fp16 conversion.
 // Set GGML_GFX906_NO_Q8 before startup to force the fp16 conversion path for A/B.
+static bool fattn_gfx906_env_enabled(const char * name) {
+    const char * env = getenv(name);
+    return env != nullptr && atoi(env) != 0;
+}
+
 static bool fattn_gfx906_can_use_q8(const ggml_tensor * t, const int64_t head_size) {
-    static const bool disable_q8 = (getenv("GGML_GFX906_NO_Q8") != nullptr);
+    static const bool disable_q8 = fattn_gfx906_env_enabled("GGML_GFX906_NO_Q8");
     if (disable_q8 || head_size == 512 || t->type != GGML_TYPE_Q8_0 || (uintptr_t) t->data % 2 != 0) {
         return false;
     }
@@ -1065,7 +1070,7 @@ static bool ggml_cuda_fattn_gfx906_eligible(const ggml_tensor * dst) {
     }
     if (K->ne[0] == 256) {
         // Correctness passes, but Qwen model benchmarks are slower than stock.
-        static const bool enable_d256 = (getenv("GGML_GFX906_D256") != nullptr);
+        static const bool enable_d256 = fattn_gfx906_env_enabled("GGML_GFX906_D256");
         if (!enable_d256) {
             return false;
         }
