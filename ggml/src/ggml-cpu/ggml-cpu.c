@@ -2416,6 +2416,23 @@ static void ggml_compute_forward_mul_mat_id_scale(
     }
 }
 
+static inline void ggml_cpu_prefetch(const void * ptr) {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(ptr, 0, 3);
+#elif defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
+    _mm_prefetch((const char *) ptr, _MM_HINT_T0);
+#else
+    UNUSED(ptr);
+#endif
+}
+
+static inline void ggml_cpu_prefetch_range(const char * ptr, size_t size) {
+    const char * end = ptr + size;
+    for (; ptr < end; ptr += GGML_CACHE_LINE) {
+        ggml_cpu_prefetch(ptr);
+    }
+}
+
 static void ggml_compute_forward_mul_mat_id_impl(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst,
@@ -2558,6 +2575,33 @@ static void ggml_compute_forward_mul_mat_id_impl(
     }
 
     ggml_barrier(params->threadpool);
+
+    if (ids->ne[1] <= 2) {
+        int first_a = -1;
+        for (int cur_a = 0; cur_a < n_as; ++cur_a) {
+            if (matrix_row_counts[cur_a] != 0) {
+                first_a = cur_a;
+                break;
+            }
+        }
+        if (first_a >= 0) {
+            // Demand loads ramp up too slowly for cold small-batch expert rows.
+            const int64_t drw = (ne01 + nth - 1)/nth;
+            const int64_t r0 = MIN(ne01, drw*ith);
+            const int64_t r1 = MIN(ne01, r0 + drw);
+
+            const char * base0 = (const char *) ggml_numa_mirror_remap(src0->data) + first_a*nb02;
+            const int64_t len0 = MIN((int64_t) (64*1024), (r1 - r0)*(int64_t) nb01);
+            ggml_cpu_prefetch_range(base0 + r0*nb01, (size_t) len0);
+
+            if (dst2 != NULL) {
+                const struct ggml_tensor * src02 = dst2->src[0];
+                const char * base1 = (const char *) ggml_numa_mirror_remap(src02->data) + first_a*src02->nb[2];
+                const int64_t len1 = MIN((int64_t) (64*1024), (r1 - r0)*(int64_t) src02->nb[1]);
+                ggml_cpu_prefetch_range(base1 + r0*src02->nb[1], (size_t) len1);
+            }
+        }
+    }
 
     for (int cur_a = 0; cur_a < n_as; ++cur_a) {
         const int64_t cne1 = matrix_row_counts[cur_a];
