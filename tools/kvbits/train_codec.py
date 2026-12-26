@@ -139,3 +139,94 @@ def sample_batch(tokens: torch.Tensor, T: int, rng) -> torch.Tensor:
     hi = len(tokens) - T - 1
     start = int(rng.integers(0, max(1, hi)))
     return tokens[start:start + T][None]
+
+
+# --------------------------------------------------------- model integration
+# Teacher capture: hidden states between layers are captured once; per-layer
+# post-rope k/v recomputed offline from module weights — zero attention surgery.
+# Student pass: per-layer custom attention replacing coded-region k/v with
+# decoded codes, exact elsewhere (fixed split per TRAINING-SPEC: the oracle's
+# own training-time approximation of sliding-window inference).
+
+import torch.nn.functional as F
+
+@torch.no_grad()
+def capture_hidden(model, ids: torch.Tensor, pos: torch.Tensor) -> tuple:
+    """one exact pass; returns (per-layer attention-input hidden states,
+    final hidden states after norm). Uses output_hidden_states."""
+    out = model(ids[None], position_ids=pos[None], output_hidden_states=True,
+                use_cache=False)
+    hs = out.hidden_states  # tuple[L+1] of [1, T, n_embd]; hs[0]=embed, hs[l]=after layer l
+    return [h[0] for h in hs[:-1]], model.model.norm(hs[-1][0])
+
+def qwen3_kv_from_hidden(model, l: int, x: torch.Tensor, pos: torch.Tensor):
+    """recompute post-rope k/v of layer l from its attention input x [T, n_embd]
+    (pre-input_layernorm hidden state). Returns k, v as [T, H_kv, d]."""
+    layer = model.model.layers[l]
+    x = layer.input_layernorm(x)
+    attn = layer.self_attn
+    H_kv = attn.config.num_key_value_heads
+    d = attn.head_dim
+    k = attn.k_proj(x).view(-1, H_kv, d)
+    v = attn.v_proj(x).view(-1, H_kv, d)
+    k = attn.k_norm(k)
+    # rope: transformers apply_rotary_pos_emb expects [batch, heads, seq, dim]
+    cos, sin = model.model.rotary_emb(x[None], pos[None])
+    kh = k.transpose(0, 1)[None]  # [1, H_kv, T, d]
+    from transformers.models.qwen3 import modeling_qwen3 as mq
+    k, _ = mq.apply_rotary_pos_emb(kh, kh, cos, sin)
+    return k[0].transpose(0, 1), v  # [T, H_kv, d] each
+
+def student_attention(model, l: int, x: torch.Tensor, pos: torch.Tensor,
+                      k_dec: torch.Tensor, v_dec: torch.Tensor,
+                      T: int, sinks: int = SINKS, window: int = WINDOW):
+    """one layer's attention with coded-region k/v replaced by decoded codes.
+    x [T, n_embd]; k_dec/v_dec [T, H_kv, d] decoded values for ALL positions
+    (only the coded region rows are used). Exact paths are detached."""
+    layer = model.model.layers[l]
+    x = layer.input_layernorm(x)
+    attn = layer.self_attn
+    H_q = attn.config.num_attention_heads
+    H_kv = attn.config.num_key_value_heads
+    d = attn.head_dim
+    q = attn.q_norm(attn.q_proj(x).view(-1, H_q, d))
+    k_ex = attn.k_norm(attn.k_proj(x).view(-1, H_kv, d)).detach()
+    v_ex = attn.v_proj(x).view(-1, H_kv, d).detach()
+    cos, sin = model.model.rotary_emb(x[None], pos[None])
+    from transformers.models.qwen3 import modeling_qwen3 as mq
+    qh = q.transpose(0, 1)[None]
+    kh = k_ex.transpose(0, 1)[None]
+    q, k_ex = mq.apply_rotary_pos_emb(qh, kh, cos, sin)
+    q = q[0].transpose(0, 1)          # [T, H_q, d]
+    k_ex = k_ex[0].transpose(0, 1)    # [T, H_kv, d] post-rope exact
+    # mixed k/v: positions [sinks, T-window) use decoded, edges exact
+    lo, hi = sinks, max(sinks, T - window)
+    k_mix = torch.cat([k_ex[:lo], k_dec[lo:hi], k_ex[hi:]], 0)
+    v_mix = torch.cat([v_ex[:lo], v_dec[lo:hi], v_ex[hi:]], 0)
+    # causal SDPA with gqa expansion
+    qh4 = q.transpose(0, 1)[None]     # [1, H_q, T, d]
+    kh4 = k_mix.transpose(0, 1)[None]
+    vh4 = v_mix.transpose(0, 1)[None]
+    rep = H_q // H_kv
+    kh4 = kh4.repeat_interleave(rep, 1)
+    vh4 = vh4.repeat_interleave(rep, 1)
+    o = F.scaled_dot_product_attention(qh4, kh4, vh4, is_causal=True,
+                                       scale=attn.scaling if hasattr(attn, 'scaling') else None)
+    o = o[0].transpose(0, 1).reshape(T, -1)
+    return attn.o_proj(o)
+
+
+def student_hidden(model, ids: torch.Tensor, pos: torch.Tensor,
+                   kds: list, vds: list, train: bool = True) -> torch.Tensor:
+    """full student forward: all layers, attention via student_attention with
+    per-layer decoded codes, MLPs standard. Returns final normed hidden [T, embd].
+    kds/vds: per-layer decoded k/v [T, H_kv, d] (grad-carrying)."""
+    m = model.model
+    x = m.embed_tokens(ids)
+    T = ids.shape[0]
+    for l, layer in enumerate(m.layers):
+        a = student_attention(model, l, x, pos, kds[l], vds[l], T)
+        x = x + a
+        xn = layer.post_attention_layernorm(x)
+        x = x + layer.mlp(xn)
+    return m.norm(x)
