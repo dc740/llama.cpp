@@ -796,7 +796,7 @@ def build_frame(model, wh: Whitening, ids_chunks: list, pos_chunks: list,
             q = layer.q_proj(x.to(layer.q_proj.weight.dtype)).float()
             q = q.view(T, H, g_q, d)  # [T, H_kv, g, d]
             qf = q[sinks:]
-            Sq[l] += torch.einsum('nhgd,nhge->hde', qf, qf).double()
+            Sq[l] += torch.einsum('nhgd,nhge->hde', qf.double(), qf.double()).cpu()
             K_all[l].append(k[sinks:].float().cpu())
             V_all[l].append(v[sinks:].float().cpu())
         pos_all.append(pos[sinks:].cpu())
@@ -823,7 +823,7 @@ def build_frame(model, wh: Whitening, ids_chunks: list, pos_chunks: list,
         mu /= n_tot
         wh.mu[l] = mu.to(device)
         Ak = (Sq[l] / (n_tot * g_q)).float()
-        Av = value_metric_qwen3(model, l)
+        Av = value_metric_qwen3(model, l).cpu()
         Lk = [sqrt_metric(Ak[h]) for h in range(H)]
         Lv = [sqrt_metric(Av[h]) for h in range(H)]
         wh.Lk[l] = torch.stack([x[0] for x in Lk]).to(device)
