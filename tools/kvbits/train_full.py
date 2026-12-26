@@ -36,11 +36,13 @@ def main():
                              python_tokens, held_out)
     torch.set_num_threads(a.threads)
     torch.manual_seed(0)
+    from train_codec import register_fp32mem_attention
+    register_fp32mem_attention()
     dev = a.device
     print(f'loading {a.model}...', flush=True)
     tok = AutoTokenizer.from_pretrained(a.model)
     model = AutoModelForCausalLM.from_pretrained(
-        a.model, dtype=torch.bfloat16, attn_implementation='sdpa').to(dev).eval()
+        a.model, dtype=torch.bfloat16, attn_implementation='fp32mem').to(dev).eval()
     for p in model.parameters():
         p.requires_grad_(False)
 

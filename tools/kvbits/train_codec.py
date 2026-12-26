@@ -881,3 +881,35 @@ def build_frame(model, wh: Whitening, ids_chunks: list, pos_chunks: list,
     wh.wv = wv_list
     wh.c = [c.to(device) for c in c_list]
     return wh
+
+
+# ---------- transformers attention hook: fp32 mem-efficient ----------
+# On Pascal sm61 the bf16 path falls to the math backend, materializing
+# [H,T,T] fp32 — 8.6GB per layer at T=8192. fp32 inputs unlock the
+# memory-efficient kernel (never materializes). Output cast back to bf16 —
+# same rounding as the native path, fp32 accumulation is strictly better.
+
+def fp32mem_attention_forward(module, query, key, value, attention_mask,
+                              scaling, dropout=0.0, **kwargs):
+    is_causal = query.shape[2] > 1 and attention_mask is None
+    qdtype = query.dtype
+    o = torch.nn.functional.scaled_dot_product_attention(
+        query.float(), key.float(), value.float(), attn_mask=attention_mask,
+        dropout_p=dropout, is_causal=is_causal, scale=scaling,
+        enable_gqa=(query.shape[1] != key.shape[1]))
+    return o.transpose(1, 2).contiguous().to(qdtype), None
+
+
+def register_fp32mem_attention(name: str = 'fp32mem'):
+    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+    if hasattr(ALL_ATTENTION_FUNCTIONS, 'register'):
+        ALL_ATTENTION_FUNCTIONS.register(name, fp32mem_attention_forward)
+    ALL_ATTENTION_FUNCTIONS[name] = fp32mem_attention_forward
+    try:
+        from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS
+        sdpa_mask = ALL_MASK_ATTENTION_FUNCTIONS['sdpa']
+        if hasattr(ALL_MASK_ATTENTION_FUNCTIONS, 'register'):
+            ALL_MASK_ATTENTION_FUNCTIONS.register(name, sdpa_mask)
+        ALL_MASK_ATTENTION_FUNCTIONS[name] = sdpa_mask
+    except (ImportError, KeyError):
+        pass
