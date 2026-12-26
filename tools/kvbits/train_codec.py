@@ -495,9 +495,9 @@ def start_band(model, wh: Whitening, ids_chunks: list, pos_chunks: list,
             y = layer_target(k, v, pos, wh.mu[l], wh.Lk[l], wh.Lv[l],
                              wh.wk[l], wh.wv[l], wh.theta, wh.d)
             y = y - wh.c[l][None, :]  # centre by column means
-            Y0[l].append(y[sinks:].float())
+            Y0[l].append(y[sinks:].half())
     Y0 = [torch.cat(ys, 0) for ys in Y0]
-    Yres = [y.clone() for y in Y0]
+    Yres = [y.clone() for y in Y0]  # fp16 storage — fp32 only in transients
     N = len(Y0[0])
     Z = torch.zeros(N, r, device=device)
     gen = torch.Generator(device=device).manual_seed(0)
@@ -518,15 +518,15 @@ def start_band(model, wh: Whitening, ids_chunks: list, pos_chunks: list,
         Q = torch.zeros(N, qdim, device=device)
         for l in act:
             Om = torch.randn(D2, qdim, device=device, generator=gen)
-            Q.add_(Yres[l] @ Om)
+            Q.add_(Yres[l].float() @ Om)
         Q = torch.linalg.qr(Q)[0]
         for _ in range(2):
             Qn = torch.zeros_like(Q)
             for l in act:
-                Bl = Yres[l].T @ Q
-                Qn.add_(Yres[l] @ Bl)
+                Bl = Yres[l].float().T @ Q
+                Qn.add_(Yres[l].float() @ Bl)
             Q = torch.linalg.qr(Qn)[0]
-        B_cat = torch.cat([Yres[l].T @ Q for l in act], 0)
+        B_cat = torch.cat([Yres[l].float().T @ Q for l in act], 0)
         _, Sval, Vh = torch.linalg.svd(B_cat, full_matrices=False)
         u = Q @ (Vh[:k].T * Sval[:k])
         step = 2.0 * u.std(0).clamp_min(1e-12)
@@ -535,14 +535,14 @@ def start_band(model, wh: Whitening, ids_chunks: list, pos_chunks: list,
         Z[:, c0:c0 + k] = zb
         Gsub = (zb.T @ zb).double()
         for l in act:
-            Dl = solve_spd(Gsub, (zb.T @ Yres[l]).double())
-            Yres[l] = Yres[l] - zb @ Dl
+            Dl = solve_spd(Gsub, (zb.T @ Yres[l].float()).double())
+            Yres[l] = (Yres[l].float() - zb @ Dl).half()
     # final exact joint least-squares D per layer slice + scaled banded pinv E
     D_list = []
     G_all = torch.zeros(r, r, dtype=torch.float64, device=device)
     for l in range(L):
         Zl = Z[:, idxs[l]]
-        Dl = solve_spd((Zl.T @ Zl).double(), (Zl.T @ Y0[l]).double())
+        Dl = solve_spd((Zl.T @ Zl).double(), (Zl.T @ Y0[l].float()).double())
         D_list.append(Dl)
         G_all[idxs[l][:, None], idxs[l]] += (Dl @ Dl.T).double()
     G_all += 1e-3 * G_all.diagonal().mean() * torch.eye(r, dtype=torch.float64, device=device)
@@ -552,17 +552,17 @@ def start_band(model, wh: Whitening, ids_chunks: list, pos_chunks: list,
     # scale E to use the full int4 range, requantize, refit D on quantized codes
     H_hat = torch.zeros(N, r, device=device)
     for l in range(L):
-        H_hat.index_add_(1, idxs[l], Y0[l] @ E_list[l])
+        H_hat.index_add_(1, idxs[l], Y0[l].float() @ E_list[l])
     sign = torch.where((Z * H_hat).sum(0) >= 0, 1.0, -1.0)
     alpha = sign * Z.std(0) / H_hat.std(0).clamp_min(1e-8)
     for l in range(L):
         E_list[l].mul_(alpha[idxs[l]][None, :])
     Z_dep = quantize_odd(H_hat * alpha[None, :], levels)
     D_list = [solve_spd((Z_dep[:, idxs[l]].T @ Z_dep[:, idxs[l]]).double(),
-                        (Z_dep[:, idxs[l]].T @ Y0[l]).double()) for l in range(L)]
+                        (Z_dep[:, idxs[l]].T @ Y0[l].float()).double()) for l in range(L)]
     num = den = 0.0
     for l in range(L):
-        y = Y0[l]
+        y = Y0[l].float()
         num += float((y - Z_dep[:, idxs[l]] @ D_list[l]).pow(2).sum())
         den += float(y.pow(2).sum())
     rel_err = (num / den) ** 0.5
