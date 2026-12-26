@@ -721,7 +721,8 @@ def held_out(model, pair, wh, idxs, src: list, n: int = 12, device='cpu',
 
 def train_loop(model, pair, wh, idxs, src: list, steps: int, lr: float, total: int,
                device='cpu', pos_jump: bool = False, rep: int = 0,
-               log_fn=print, ckpt_fn=None, T: int = T_SEQ, s_pos: int = S_POS):
+               log_fn=print, ckpt_fn=None, T: int = T_SEQ, s_pos: int = S_POS,
+               opt_state: dict = None):
     """Adam with per-coordinate relative scaling: each code coordinate learns at
     lr times its own mean scale — uniform relative speed. warmup 20, cosine to 10%."""
     params = list(pair.E) + list(pair.D)
@@ -739,8 +740,12 @@ def train_loop(model, pair, wh, idxs, src: list, steps: int, lr: float, total: i
           [sd[ix.to(device)][:, None] for ix in idxs]
     for p in params:
         p.requires_grad_(True)
-    m = [torch.zeros_like(p) for p in params]
-    s2 = [torch.zeros_like(p) for p in params]
+    if opt_state and 'm' in opt_state:
+        m = [mi.to(device) for mi in opt_state['m']]
+        s2 = [si.to(device) for si in opt_state['s2']]
+    else:
+        m = [torch.zeros_like(p) for p in params]
+        s2 = [torch.zeros_like(p) for p in params]
     b1, b2 = 0.9, 0.999
     rng, rng2 = np.random.default_rng(0), np.random.default_rng(3)
     step, curve = 0, []

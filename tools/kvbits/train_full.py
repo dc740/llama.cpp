@@ -100,6 +100,7 @@ def main():
                 pair.E[l].copy_(sd['E'][l])
                 pair.D[l].copy_(sd['D'][l])
         start_step = sd.get('step', 0)
+        resume_opt = sd.get('opt')
     elif os.path.exists(init_path):
         print('loading cached init...', flush=True)
         sd = torch.load(init_path, map_location=dev, weights_only=False)
@@ -134,6 +135,7 @@ def main():
                    init_path)
         start_step = 0
 
+    resume_opt = locals().get('resume_opt')
     for l in range(L):
         pair.E[l] = torch.nn.Parameter(pair.E[l].to(dev))
         pair.D[l] = torch.nn.Parameter(pair.D[l].to(dev))
@@ -159,7 +161,8 @@ def main():
     t0 = time.time()
     curve = train_loop(model, pair, wh, idxs, src, steps=a.steps, lr=a.lr,
                        total=total, device=dev, pos_jump=a.pos_jump,
-                       rep=a.repeat, log_fn=log_fn, ckpt_fn=ckpt_fn, T=a.seq_len, s_pos=a.s_pos)
+                       rep=a.repeat, log_fn=log_fn, ckpt_fn=ckpt_fn, T=a.seq_len, s_pos=a.s_pos,
+                       opt_state=resume_opt if a.resume else None)
     print(f'training done in {(time.time()-t0)/3600:.1f}h', flush=True)
     final = {'step': a.steps, **held_out(model, pair, wh, idxs, src, device=dev)}  # full T=8192 eval at end
     print('final held_out:', final, flush=True)
