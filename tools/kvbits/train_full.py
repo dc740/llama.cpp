@@ -22,6 +22,7 @@ def main():
     ap.add_argument('--levels', type=int, default=16)
     ap.add_argument('--cyclic', action='store_true', default=True)
     ap.add_argument('--pos-jump', action='store_true')
+    ap.add_argument('--s-pos', type=int, default=32768)
     ap.add_argument('--repeat', type=int, default=2048)
     ap.add_argument('--out', required=True)
     ap.add_argument('--resume', default='')
@@ -140,7 +141,7 @@ def main():
     pair.D = torch.nn.ParameterList(pair.D)
 
     src = [wiki, py]
-    step0 = {'step': start_step, **held_out(model, pair, wh, idxs, src, device=dev)}
+    step0 = {'step': start_step, **held_out(model, pair, wh, idxs, src, device=dev, T_eval=2048, n=4, n_rep=2)}
     print('initial held_out:', step0, flush=True)
 
     def log_fn(d):
@@ -155,9 +156,9 @@ def main():
     t0 = time.time()
     curve = train_loop(model, pair, wh, idxs, src, steps=a.steps, lr=a.lr,
                        total=total, device=dev, pos_jump=a.pos_jump,
-                       rep=a.repeat, log_fn=log_fn, ckpt_fn=ckpt_fn, T=a.seq_len)
+                       rep=a.repeat, log_fn=log_fn, ckpt_fn=ckpt_fn, T=a.seq_len, s_pos=a.s_pos)
     print(f'training done in {(time.time()-t0)/3600:.1f}h', flush=True)
-    final = {'step': a.steps, **held_out(model, pair, wh, idxs, src, device=dev)}
+    final = {'step': a.steps, **held_out(model, pair, wh, idxs, src, device=dev)}  # full T=8192 eval at end
     print('final held_out:', final, flush=True)
     ckpt_fn(pair, a.steps)
     print('TRAIN-DONE', flush=True)

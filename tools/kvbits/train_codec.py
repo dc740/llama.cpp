@@ -96,7 +96,7 @@ def positions(T: int, S_POS: int, rng, device, jump: bool = False) -> torch.Tens
     half with a gap jump so long-range positions are trained at 8k lengths."""
     p = torch.arange(T, device=device)
     if not jump:
-        p[SINKS:] += int(rng.integers(0, S_POS - T + 1))
+        p[SINKS:] += int(rng.integers(0, s_pos - T + 1))
         return p
     if rng.random() < 0.5:
         gap = int(rng.integers(0, max(1, S_POS - T)))
@@ -619,19 +619,19 @@ T_SEQ, S_POS, LOCK_STEPS, HELD, REPEAT, SINKS = 8192, 32768, 40, 100000, 2048, 4
 
 
 def sample_positions(rng: np.random.Generator, T: int, jump: bool = False,
-                     device='cpu') -> torch.Tensor:
+                     device='cpu', s_pos: int = S_POS) -> torch.Tensor:
     """first tokens at 0, rest up to 32k; jump=True: half contiguous, half with
     a gap before the repeat tail so far queries attend across long distances."""
     p = torch.arange(T, device=device)
     if not jump:
-        p[SINKS:] += int(rng.integers(0, S_POS - T + 1))
+        p[SINKS:] += int(rng.integers(0, s_pos - T + 1))
         return p
     if rng.random() < 0.5:
-        off = int(np.clip(rng.integers(-T // 2, S_POS - T // 2 + 1), 0, S_POS - T))
+        off = int(np.clip(rng.integers(-T // 2, s_pos - T // 2 + 1), 0, s_pos - T))
         p[SINKS:] += off
     else:
         split = T - REPEAT
-        hi_off = int(rng.integers(0, S_POS - T + 1))
+        hi_off = int(rng.integers(0, s_pos - T + 1))
         lo_off = int(rng.integers(0, hi_off + 1))
         p[SINKS:split] += lo_off
         p[split:] += hi_off
@@ -639,13 +639,13 @@ def sample_positions(rng: np.random.Generator, T: int, jump: bool = False,
 
 
 def sample_seq(src: list, i: int, rng: np.random.Generator, T: int,
-               held: bool = False, jump: bool = False, device='cpu'):
+               held: bool = False, jump: bool = False, device='cpu', s_pos: int = S_POS):
     """T tokens of one source in rotation; each source's last HELD tokens are
     never trained on."""
     x = src[i % len(src)]
     lo, hi = (len(x) - HELD, len(x) - T) if held else (0, len(x) - HELD - T)
     o = int(rng.integers(lo, hi + 1))
-    return x[o:o + T].to(device), sample_positions(rng, T, jump=jump and not held, device=device)
+    return x[o:o + T].to(device), sample_positions(rng, T, jump=jump and not held, device=device, s_pos=s_pos)
 
 
 def repeat_tail(ids: torch.Tensor, n: int, rng: np.random.Generator) -> torch.Tensor:
@@ -721,7 +721,7 @@ def held_out(model, pair, wh, idxs, src: list, n: int = 12, device='cpu',
 
 def train_loop(model, pair, wh, idxs, src: list, steps: int, lr: float, total: int,
                device='cpu', pos_jump: bool = False, rep: int = 0,
-               log_fn=print, ckpt_fn=None, T: int = T_SEQ):
+               log_fn=print, ckpt_fn=None, T: int = T_SEQ, s_pos: int = S_POS):
     """Adam with per-coordinate relative scaling: each code coordinate learns at
     lr times its own mean scale — uniform relative speed. warmup 20, cosine to 10%."""
     params = list(pair.E) + list(pair.D)
@@ -745,7 +745,7 @@ def train_loop(model, pair, wh, idxs, src: list, steps: int, lr: float, total: i
     rng, rng2 = np.random.default_rng(0), np.random.default_rng(3)
     step, curve = 0, []
     while step < steps:
-        ids, pos = sample_seq(src, step, rng, T, jump=pos_jump, device=device)
+        ids, pos = sample_seq(src, step, rng, T, jump=pos_jump, device=device, s_pos=s_pos)
         if rep and rep < T // 2:
             ids = repeat_tail(ids, rep, rng2)
         loss_val = train_step(model, pair, wh, idxs, ids, pos)
