@@ -71,8 +71,8 @@ class CodecPair(torch.nn.Module):
     def round_ste(h: torch.Tensor, levels: int = 16):
         """round to the 16 odd levels {-15..15} with straight-through gradient:
         nearest odd = clamp(round((x+1)/2)*2-1). forward uses z, grad of h passes."""
-        scale = levels - 1  # 15
-        z = torch.clamp(torch.round((h + 1) / 2) * 2 - 1, -scale, scale)
+        top = levels - 1  # 15
+        z = (2 * torch.round((h + top) / 2) - top).clamp(-top, top)
         return h + (z - h).detach()
 
     def encode(self, ys: list[torch.Tensor], idxs: list[torch.Tensor]) -> torch.Tensor:
@@ -230,3 +230,41 @@ def student_hidden(model, ids: torch.Tensor, pos: torch.Tensor,
         xn = layer.post_attention_layernorm(x)
         x = x + layer.mlp(xn)
     return m.norm(x)
+
+
+# ------------------------------------------------------- whitening contract
+# Per TRAINING-SPEC plus these exact semantics (from the contract review):
+# - keys: subtract rope-rotated mean mu BEFORE whitening — this is exactly why
+#   DECODE-SPEC attention adds the rope-mean correction term back
+# - per-layer per-side whitening matrices Lk, Lv [H, d, d_e] applied per head
+#   (einsum nhd,hde->nhe), inverse via Li; per-side scalar scales w
+# - target layout: [k-block (H*d flattened) | v-block] per layer; center
+#   vector c subtracted columnwise before encoding, re-added at decode
+
+def layer_target(k, v, pos, mu, Lk, Lv, wk, wv, theta, d):
+    """post-RoPE k/v [T, H, d] -> whitened target [T, 2*H*d] per contract."""
+    km = k.float() - rope_mean(mu, pos, theta, d)
+    def side(x, Lm, w):
+        y = torch.einsum("nhd,hde->nhe", x, Lm).reshape(len(x), -1)
+        return y * w
+    return torch.cat([side(km, Lk, wk), side(v.float(), Lv, wv)], 1)
+
+def untarget(blk_k, blk_v, pos, mu, Lik, Liv, wk, wv, theta, d, H):
+    """inverse of layer_target: blocks [T, H*d] -> post-RoPE k/v [T, H, d]."""
+    def inv(blk, Li, w):
+        y = (blk / w).view(len(blk), H, -1)
+        return torch.einsum("nhe,hed->nhd", y, Li)
+    k = inv(blk_k, Lik, wk) + rope_mean(mu, pos, theta, d)
+    return k, inv(blk_v, Liv, wv)
+
+def rope_mean(mu, pos, theta, d):
+    """R_pos mu for mean key mu [H, d] at positions pos — HF rotate_half
+    convention. Returns [T, H, d]. Contract: position-dependent only."""
+    inv = 1.0 / (theta ** (torch.arange(0, d, 2, device=mu.device, dtype=torch.float32) / d))
+    f = pos.float()[:, None] * inv[None]                       # [T, d/2]
+    cos = torch.cat([f, f], -1).cos()[None, :, :]              # [1, T, d]
+    sin = torch.cat([f, f], -1).sin()[None, :, :]
+    m = mu.float()[:, None, :]                                 # [H, 1, d]
+    rot = torch.cat([-m[..., d // 2:], m[..., :d // 2]], -1)
+    out = m * cos + rot * sin                                  # [H, T, d]
+    return out.transpose(0, 1)                                 # [T, H, d]
