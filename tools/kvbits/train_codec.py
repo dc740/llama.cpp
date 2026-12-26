@@ -913,3 +913,66 @@ def register_fp32mem_attention(name: str = 'fp32mem'):
         ALL_MASK_ATTENTION_FUNCTIONS[name] = sdpa_mask
     except (ImportError, KeyError):
         pass
+
+
+# ---------- artifact export: fold trained E/D into the published codec format ----------
+
+def export_codec(pair, wh: Whitening, idxs, slices, path: str,
+                 levels: int = 16, H_q: int = 32, sinks: int = 4,
+                 window: int = 128, block: int = 16, cyclic: bool = True,
+                 inv_freq: torch.Tensor = None):
+    """fold whitening into fp16 runtime matrices — the published artifact format.
+    WK folds LiK*(log2e/sqrt(d)/wK) per head, WV folds LiV/wV; E_f folds L*w
+    into encode side; e_bias accumulates -c@E per code variable."""
+    import math
+    L = wh.L
+    H, d = wh.H, wh.d
+    D = H * d
+    r = pair.r
+    r_layer = pair.r_layer
+    scale = math.log2(math.e) / d ** 0.5
+    layers = []
+    E_f, sE = [], []
+    e_bias = torch.zeros(r, dtype=torch.float32)
+    for l in range(L):
+        El = pair.E[l].detach().float().cpu()   # [2Hd, r_layer]
+        Dl = pair.D[l].detach().float().cpu()   # [r_layer, 2Hd]
+        c_l = wh.c[l].float().cpu()
+        e_bias.index_add_(0, idxs[l].cpu(), -(c_l @ El))
+        LK, LV = wh.Lk[l].float().cpu(), wh.Lv[l].cpu()
+        LiK, LiV = wh.Lik[l].float().cpu(), wh.Liv[l].float().cpu()
+        wK, wV = float(wh.wk[l]), float(wh.wv[l])
+        # encode side: fold L*w into E
+        EK = torch.einsum('hde,her->hdr', LK, El[:D].view(H, d, r_layer)).reshape(D, r_layer) * wK
+        EV = torch.einsum('hde,her->hdr', LV, El[D:].view(H, d, r_layer)).reshape(D, r_layer) * wV
+        Ef = torch.cat([EK, EV], 0)
+        sc = float(Ef.abs().max().clamp_min(1e-8))
+        E_f.append((Ef / sc).half().contiguous())
+        sE.append(sc)
+        # decode side: fold Li/w into WK/WV with nibble-ordered rows
+        Wk_raw, Wv_raw = Dl[:, :D], Dl[:, D:]
+        Wk_ord = torch.cat([Wk_raw[0::2], Wk_raw[1::2]]).view(-1, H, d)
+        Wv_ord = torch.cat([Wv_raw[0::2], Wv_raw[1::2]]).view(-1, H, d)
+        MK = torch.einsum('hed,rhe->hdr', LiK, Wk_ord) * (scale / wK)
+        MV = torch.einsum('rhe,hed->hrd', Wv_ord, LiV) / wV
+        sK = MK.abs().amax((1, 2)).clamp_min(1e-8)
+        sV = MV.abs().amax((1, 2)).clamp_min(1e-8)
+        WK = (MK / sK[:, None, None]).half().contiguous()
+        WV = (MV / sV[:, None, None]).half().contiguous()
+        cK, cV = c_l[:D], c_l[D:]
+        cK_f = torch.einsum('hed,he->hd', LiK, cK.view(H, d)) * (scale / wK)
+        cV_f = torch.einsum('he,hed->hd', cV.view(H, d), LiV) / wV
+        g2, s2 = slices[l][0] // 2, slices[l][1] // 2
+        layers.append({'WK': WK, 'WV': WV, 'sK': sK.contiguous(), 'sV': sV.contiguous(),
+                       'cK_f': cK_f.contiguous(), 'cV_f': cV_f.contiguous(),
+                       'cK': cK, 'cV': cV, 'mu': wh.mu[l].float().cpu(),
+                       'g2': g2, 's2': s2})
+    torch.save({
+        'layers': layers, 'E_f': E_f, 'sE': sE, 'e_bias': e_bias,
+        'r': r, 'r_layer': r_layer, 'g': slices[0][0], 'levels': levels,
+        'theta': wh.theta, 'H_kv': H, 'H_q': H_q, 'd': d,
+        'sinks': sinks, 'window': window, 'block': block, 'slices': slices,
+        'inv_freq': None if inv_freq is None else inv_freq.cpu(),
+        'cyclic': cyclic,
+    }, path)
+    return path
