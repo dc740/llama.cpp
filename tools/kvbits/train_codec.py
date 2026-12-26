@@ -695,18 +695,20 @@ def loss_only(model, pair, wh, idxs, ids, pos, window=WINDOW, start: int = 0):
     return loss, at_limit
 
 
-def held_out(model, pair, wh, idxs, src: list, n: int = 12, device='cpu'):
+def held_out(model, pair, wh, idxs, src: list, n: int = 12, device='cpu',
+             T_eval: int = 0, n_rep: int = 6):
     """fixed validation: mean KL over n held sequences (never-trained tail
-    region) + repeats KL on the copy-forced tail of 6 more + at_limit."""
+    region) + repeats KL on the copy-forced tail of n_rep more + at_limit.
+    T_eval caps eval length — full T=8192 costs minutes per sequence on P40."""
     rng = np.random.default_rng(1)
-    T = T_SEQ if len(src[0]) > T_SEQ + HELD else min(2048, len(src[0]) - HELD - 1)
+    T = T_eval or (T_SEQ if len(src[0]) > T_SEQ + HELD else min(2048, len(src[0]) - HELD - 1))
     r = []
     for i in range(n):
         ids, pos = sample_seq(src, i, rng, T, held=True, device=device)
         r.append(loss_only(model, pair, wh, idxs, ids, pos))
     rng2 = np.random.default_rng(2)
     copy_kl = []
-    for i in range(6):
+    for i in range(n_rep):
         ids, pos = sample_seq(src, i, rng2, T, held=True, device=device)
         rep = repeat_tail(ids, min(REPEAT, T // 4), rng2)
         copy_kl.append(loss_only(model, pair, wh, idxs, rep, pos,
@@ -744,7 +746,7 @@ def train_loop(model, pair, wh, idxs, src: list, steps: int, lr: float, total: i
     step, curve = 0, []
     while step < steps:
         ids, pos = sample_seq(src, step, rng, T, jump=pos_jump, device=device)
-        if rep:
+        if rep and rep < T // 2:
             ids = repeat_tail(ids, rep, rng2)
         loss_val = train_step(model, pair, wh, idxs, ids, pos)
         curve.append(float(loss_val))
