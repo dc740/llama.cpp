@@ -167,6 +167,87 @@ __global__ void k_output(const float* u, const float* WV, const float* sV,
     out[idx] = acc + oe;
 }
 
+#define BT 32
+#define RC 64
+// block per t-tile (and one head-group pass: all 32 heads in one block, thread = (h,t) pair
+// -> 32*32 = 1024 outputs / 256 threads = 4 outputs per thread)
+extern "C" __global__ void k_scores_tiled(
+        const float* qh, const uint8_t* zsl, const float* q,
+        const float* cK_f, const float* rope_m, const float* kx,
+        float* s_all, int H_q, int g, int d, int r_layer,
+        int n, int n_e, float scale) {
+    // shared: unpacked z tile [RC][BT] + qh chunk [H_q][RC]
+    __shared__ float zs[RC][BT + 1];
+    __shared__ float qs[32][RC + 1];
+    int t0 = blockIdx.x * BT;
+    int half = r_layer / 2;
+    int tid = threadIdx.x;
+    // accumulators: 4 outputs per thread: (h, t) with h = tid%32? layout: thread covers
+    // fixed (h, tlocal) pairs: idx = tid*4..tid*4+3 over 1024 outputs hmm — simpler:
+    // each thread owns outputs where linear output index o = h*BT+tl, o in [tid, 1024) step 256
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    for (int r0 = 0; r0 < r_layer; r0 += RC) {
+        // cooperative load+unpack z tile: bytes needed: vars r0..r0+RC -> packed byte index
+        // within [0, half): j<half -> byte j; j>=half -> byte j-half. RC=64 chunk may span
+        // the even/odd boundary — handle per element.
+        // total elements RC*BT/2 bytes... simpler: each of 256 threads unpacks RC*BT/256=8 elems
+        for (int e = tid; e < RC * BT; e += 256) {
+            int rr = e / BT, tl = e % BT;
+            int t = t0 + tl;
+            int j = r0 + rr;
+            float v = 0.f;
+            if (t < n) {
+                int byteidx = (j < half) ? j : (j - half);
+                uint8_t b = zsl[(size_t)t * half + byteidx];
+                v = (float)(((j < half) ? (b & 15) : (b >> 4)) * 2 - 15);
+            }
+            zs[rr][tl] = v;
+        }
+        // cooperative load qh chunk [32, RC]
+        for (int e = tid; e < 32 * RC; e += 256) {
+            int h = e / RC, rr = e % RC;
+            qs[h][rr] = qh[(size_t)h * r_layer + r0 + rr];
+        }
+        __syncthreads();
+        // accumulate: thread handles outputs o = tid + k*256, o -> (h=o/BT, tl=o%BT)
+        for (int k = 0; k < 4; k++) {
+            int o = tid + k * 256;
+            if (o >= 32 * BT) break;
+            int h = o / BT, tl = o % BT;
+            float a = acc[k];
+            for (int rr = 0; rr < RC; rr++) a += qs[h][rr] * zs[rr][tl];
+            acc[k] = a;
+        }
+        __syncthreads();
+    }
+    // write out + add offsets/rope/exact parts (non-GEMM terms, cheap, reuse existing logic)
+    int m = n + n_e;
+    for (int k = 0; k < 4; k++) {
+        int o = tid + k * 256;
+        if (o >= 32 * BT) break;
+        int h = o / BT, tl = o % BT;
+        int t = t0 + tl;
+        if (t >= n) continue;
+        int hk = h / g;
+        float ck = 0.f, rm = 0.f;
+        for (int i = 0; i < d; i++) {
+            ck += q[h * d + i] * cK_f[hk * d + i];
+            rm += q[h * d + i] * scale * rope_m[((size_t)t * (H_q / g) + hk) * d + i];
+        }
+        s_all[(size_t)h * m + t] = acc[k] + ck + rm;
+    }
+    // exact-region scores: threads cooperatively cover H_q x n_e (small)
+    for (int e = tid; e < 32 * n_e; e += 256) {
+        int h = e / n_e, te = e % n_e;
+        if (h >= H_q) break;
+        int hk = h / g;
+        float a = 0.f;
+        for (int i = 0; i < d; i++)
+            a += q[h * d + i] * scale * kx[((size_t)hk * n_e + te) * d + i];
+        s_all[(size_t)h * m + n + te] = a;
+    }
+}
+
 static float* dcopy(const float* h, size_t n) {
     float* p; CK(cudaMalloc(&p, n * 4)); CK(cudaMemcpy(p, h, n * 4, cudaMemcpyHostToDevice));
     return p;
@@ -237,7 +318,7 @@ int main(int argc, char** argv) {
             int nb = (n * (r_layer / 2) + 255) / 256;
             k_unpack<<<nb, 256>>>(dzsl, dzord, n, r_layer);
             k_qfold<<<(H_q * r_layer + 255) / 256, 256>>>(dq, dWK, dsK, dqh, H_q, g, d, r_layer);
-            k_scores<<<(H_q * m + 255) / 256, 256>>>(dqh, dzord, dq, dcK, drope, dkx, ds,
+            k_scores_tiled<<<(n + BT - 1) / BT, 256>>>(dqh, dzsl, dq, dcK, drope, dkx, ds,
                                                      H_q, g, d, r_layer, n, n_e, scale);
             k_softmax<<<H_q, 256>>>(ds, H_q, m);
             k_uacc<<<(H_q * r_layer + 255) / 256, 256>>>(ds, dzord, du, dcm, H_q, r_layer, n, m);
