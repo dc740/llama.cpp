@@ -766,7 +766,8 @@ def train_loop(model, pair, wh, idxs, src: list, steps: int, lr: float, total: i
             mean_kl = float(np.mean(curve[-LOCK_STEPS:]))
             log_fn({'step': step, 'train_kl': round(mean_kl, 4)})
             if ckpt_fn:
-                ckpt_fn(pair, step)
+                ckpt_fn(pair, step, opt_state={'m': [mi.cpu() for mi in m],
+                                               's2': [si.cpu() for si in s2]})
     return curve
 
 

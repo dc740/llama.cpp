@@ -147,11 +147,14 @@ def main():
     def log_fn(d):
         print({'time': round(time.time()), **d}, flush=True)
 
-    def ckpt_fn(pair, step):
-        torch.save({'E': [p.detach().cpu() for p in pair.E],
-                    'D': [p.detach().cpu() for p in pair.D], 'step': step,
-                    'lr': a.lr, 'r': a.r, 'r_layer': a.r_layer, 'g': a.g,
-                    'levels': a.levels, 'cyclic': a.cyclic}, a.out)
+    def ckpt_fn(pair, step, opt_state=None):
+        sd = {'E': [p.detach().cpu() for p in pair.E],
+              'D': [p.detach().cpu() for p in pair.D], 'step': step,
+              'lr': a.lr, 'r': a.r, 'r_layer': a.r_layer, 'g': a.g,
+              'levels': a.levels, 'cyclic': a.cyclic}
+        if opt_state:
+            sd['opt'] = opt_state
+        torch.save(sd, a.out)
 
     t0 = time.time()
     curve = train_loop(model, pair, wh, idxs, src, steps=a.steps, lr=a.lr,
