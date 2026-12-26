@@ -223,14 +223,25 @@ def student_hidden(model, ids: torch.Tensor, pos: torch.Tensor,
     """full student forward: all layers, attention via student_attention with
     per-layer decoded codes, MLPs standard. Returns final normed hidden [T, embd].
     kds/vds: per-layer decoded k/v [T, H_kv, d] (grad-carrying)."""
+    from torch.utils.checkpoint import checkpoint
     m = model.model
     x = m.embed_tokens(ids)
     T = ids.shape[0]
-    for l, layer in enumerate(m.layers):
-        a = student_attention(model, l, x, pos, kds[l], vds[l], T)
+
+    def layer_fn(x, kd, vd, l):
+        layer = m.layers[l]
+        a = student_attention(model, l, x, pos, kd, vd, T)
         x = x + a
         xn = layer.post_attention_layernorm(x)
-        x = x + layer.mlp(xn)
+        return x + layer.mlp(xn)
+
+    for l in range(len(m.layers)):
+        if train:
+            # recompute per-layer activations in backward — mandatory at T=8192
+            # (attention matrices alone are GBs per layer otherwise)
+            x = checkpoint(layer_fn, x, kds[l], vds[l], l, use_reentrant=False)
+        else:
+            x = layer_fn(x, kds[l], vds[l], l)
     return m.norm(x)
 
 
