@@ -45,8 +45,10 @@ def main():
         from train_codec import configure_attention, probe_attention_dtype
         adt = {'fp32': torch.float32, 'bf16': torch.bfloat16}.get(a.attn_dtype)
         if adt is None:
-            adt = probe_attention_dtype(torch.device('cuda'))
-        configure_attention(adt)
+            adt, backends = probe_attention_dtype(torch.device('cuda'))
+            configure_attention(adt, backends)
+        else:
+            configure_attention(adt)
         print(f'attention io dtype: {adt}', flush=True)
     print(f'loading {a.model}...', flush=True)
     tok = AutoTokenizer.from_pretrained(a.model)

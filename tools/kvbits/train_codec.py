@@ -215,10 +215,10 @@ def student_attention(model, l: int, x: torch.Tensor, pos: torch.Tensor,
     # [H,T,T] fp32 — fatal at scale); ROCm/RDNA runs bf16 natively at half
     # the memory with tensor cores. ATTN_DTYPE set by configure_attention().
     adt = ATTN_DTYPE
-    if qh4.is_cuda:
-        from torch.nn.attention import sdpa_kernel, SDPBackend
+    if qh4.is_cuda and ATTN_BACKENDS:
+        from torch.nn.attention import sdpa_kernel
         try:
-            with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION]):
+            with sdpa_kernel(ATTN_BACKENDS):
                 o = F.scaled_dot_product_attention(qh4.to(adt), kh4.to(adt), vh4.to(adt), is_causal=True,
                                                    scale=attn.scaling if hasattr(attn, 'scaling') else None)
         except RuntimeError:
@@ -897,28 +897,41 @@ def build_frame(model, wh: Whitening, ids_chunks: list, pos_chunks: list,
 # fp32: required on Pascal (sm61) — bf16 has no mem-efficient kernel there.
 # bf16: correct on ROCm/RDNA — native mem-efficient/flash paths, half memory.
 ATTN_DTYPE = torch.float32
+ATTN_BACKENDS = None  # None = let torch pick; else list for sdpa_kernel
 
 
-def configure_attention(dtype):
-    global ATTN_DTYPE
+def configure_attention(dtype, backends=None):
+    global ATTN_DTYPE, ATTN_BACKENDS
     ATTN_DTYPE = dtype
+    ATTN_BACKENDS = backends
 
 
-def probe_attention_dtype(device) -> torch.dtype:
-    """bf16 if the mem-efficient backend accepts it on this device, else fp32.
-    probes once with a small causal GQA-shaped input."""
+def probe_attention_dtype(device):
+    """pick (dtype, backends) by testing backward-capable kernels — training
+    needs backward. ROCm/RDNA: bf16 flash+memeff work, fp32 has no kernels.
+    Pascal sm61: only fp32 mem-efficient. Returns (dtype, backends)."""
     if not torch.cuda.is_available():
-        return torch.float32
+        return torch.float32, None
     from torch.nn.attention import sdpa_kernel, SDPBackend
-    q = torch.randn(1, 4, 64, 128, device=device, dtype=torch.bfloat16)
-    k = torch.randn(1, 4, 64, 128, device=device, dtype=torch.bfloat16)
-    v = torch.randn(1, 4, 64, 128, device=device, dtype=torch.bfloat16)
-    try:
-        with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION]):
-            F.scaled_dot_product_attention(q, k, v, is_causal=True)
-        return torch.bfloat16
-    except RuntimeError:
-        return torch.float32
+
+    def backward_ok(dtype, backend):
+        q = torch.randn(1, 8, 64, 128, device=device, dtype=dtype, requires_grad=True)
+        k = torch.randn(1, 2, 64, 128, device=device, dtype=dtype, requires_grad=True)
+        v = torch.randn(1, 2, 64, 128, device=device, dtype=dtype, requires_grad=True)
+        try:
+            with sdpa_kernel([backend]):
+                o = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
+                o.sum().backward()
+            torch.cuda.synchronize()
+            return True
+        except RuntimeError:
+            return False
+
+    if backward_ok(torch.bfloat16, SDPBackend.FLASH_ATTENTION):
+        return torch.bfloat16, [SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION]
+    if backward_ok(torch.bfloat16, SDPBackend.EFFICIENT_ATTENTION):
+        return torch.bfloat16, [SDPBackend.EFFICIENT_ATTENTION]
+    return torch.float32, [SDPBackend.EFFICIENT_ATTENTION]
 
 
 # ---------- transformers attention hook: fp32 mem-efficient ----------
