@@ -13,6 +13,7 @@
 #include <sstream>
 #include <chrono>
 #include <cuda_runtime.h>
+#include <cublas_v2.h>
 
 #define CK(x) do { cudaError_t e = (x); if (e != cudaSuccess) { \
     fprintf(stderr, "cuda %s at %d\n", cudaGetErrorString(e), __LINE__); exit(1); } } while (0)
@@ -152,15 +153,28 @@ __global__ void k_output(const float* u, const float* WV, const float* sV,
                          const float* cV_f, const float* cmass, const float* probs,
                          const float* vx, float* out, int H_q, int g, int d,
                          int r_layer, int n, int n_e, int m) {
+    // gridDim.y = r-chunks (split reduction), block per linear (h,i) x chunk
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= H_q * d) return;
     int h = idx / d, i = idx % d;
     int hk = h / g;
+    int nch = gridDim.y;
+    int chunk = (r_layer + nch - 1) / nch;
+    int r0 = blockIdx.y * chunk, r1 = min(r_layer, r0 + chunk);
     const float* wv = WV + (size_t)hk * r_layer * d;
     float acc = 0.f;
-    for (int r = 0; r < r_layer; r++) acc += u[(size_t)h * r_layer + r] * wv[(size_t)r * d + i];
-    acc *= sV[hk];
-    acc += cmass[h] * cV_f[hk * d + i];
+    for (int r = r0; r < r1; r++) acc += u[(size_t)h * r_layer + r] * wv[(size_t)r * d + i];
+    // partials into out via atomic; finalize done in k_outfinal
+    atomicAdd((float*)&out[idx], acc);
+}
+__global__ void k_outfinal(float* out, const float* sV, const float* cV_f,
+                           const float* cmass, const float* probs, const float* vx,
+                           int H_q, int g, int d, int n, int n_e, int m) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= H_q * d) return;
+    int h = idx / d, i = idx % d;
+    int hk = h / g;
+    float acc = out[idx] * sV[hk] + cmass[h] * cV_f[hk * d + i];
     const float* pe = probs + (size_t)h * m + n;
     float oe = 0.f;
     for (int t = 0; t < n_e; t++) oe += pe[t] * vx[((size_t)hk * n_e + t) * d + i];
@@ -229,12 +243,10 @@ extern "C" __global__ void k_scores_tiled(
         int t = t0 + tl;
         if (t >= n) continue;
         int hk = h / g;
-        float ck = 0.f, rm = 0.f;
-        for (int i = 0; i < d; i++) {
-            ck += q[h * d + i] * cK_f[hk * d + i];
-            rm += q[h * d + i] * scale * rope_m[((size_t)t * (H_q / g) + hk) * d + i];
-        }
-        s_all[(size_t)h * m + t] = acc[k] + ck + rm;
+        float rm = 0.f;
+        const float* rt = rope_m + (size_t)hk * d * n;
+        for (int i = 0; i < d; i++) rm += q[h * d + i] * scale * rt[(size_t)i * n + t];
+        s_all[(size_t)h * m + t] = acc[k] + cK_f[h] + rm;
     }
     // exact-region scores: threads cooperatively cover H_q x n_e (small)
     for (int e = tid; e < 32 * n_e; e += 256) {
@@ -307,6 +319,74 @@ __global__ void k_uacc_tiled(const float* probs, const uint8_t* zsl, float* u, f
     }
 }
 
+
+__global__ void k_ropeT(const float* rope_m, float* ropeT, int n, int H_kv, int d) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n * H_kv * d) return;
+    int t = idx / (H_kv * d);
+    int rem = idx % (H_kv * d);
+    int hk = rem / d, i = rem % d;
+    ropeT[((size_t)hk * d + i) * n + t] = rope_m[idx];
+}
+__global__ void k_ckfold(const float* q, const float* cK_f, float* ck_arr,
+                         int H_q, int g, int d) {
+    int h = blockIdx.x * blockDim.x + threadIdx.x;
+    if (h >= H_q) return;
+    int hk = h / g;
+    float acc = 0.f;
+    for (int i = 0; i < d; i++) acc += q[h * d + i] * cK_f[hk * d + i];
+    ck_arr[h] = acc;
+}
+
+
+// cublas GEMM wrappers — derivations:
+// row-major qh [H_q,r] = col-major Qh' [r,H_q] lda r; z_ord [n,r] row = colmaj Z' [r,n] lda r
+// s_all/probs [H_q,m] row = colmaj [m,H_q] lda m; u [H_q,r] row = colmaj [r,H_q] lda r
+static void gemm_scores(cublasHandle_t h, const float* z_ord, const float* qh,
+                        float* s_all, int n, int H_q, int r_layer, int m, cudaStream_t stream) {
+    float one = 1.f, zero = 0.f;
+    // S'[n,H_q] coded block = Z'^T Qh' : OP_T x OP_N, ldc=m lands in coded cols
+    cublasSetStream(h, stream);
+    cublasSgemm(h, CUBLAS_OP_T, CUBLAS_OP_N, n, H_q, r_layer,
+                &one, z_ord, r_layer, qh, r_layer, &zero, s_all, m);
+}
+static void gemm_uacc(cublasHandle_t h, const float* z_ord, const float* probs,
+                      float* u, int n, int H_q, int r_layer, int m) {
+    float one = 1.f, zero = 0.f;
+    // U'[r,H_q] = Z' P' : OP_N x OP_N, reading first n rows of P' (ldb=m)
+    cublasSgemm(h, CUBLAS_OP_N, CUBLAS_OP_N, r_layer, H_q, n,
+                &one, z_ord, r_layer, probs, m, &zero, u, r_layer);
+}
+// epilogue: add ck_arr[h] + rope term (ropeT coalesced) + exact-region scores
+__global__ void k_epilogue(float* s_all, const float* q, const float* ck_arr,
+                           const float* ropeT, const float* kx, float scale,
+                           int H_q, int g, int d, int n, int n_e, int m) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= H_q * m) return;
+    int h = idx / m, t = idx % m;
+    int hk = h / g;
+    if (t < n) {
+        float rm = 0.f;
+        const float* rt = ropeT + (size_t)hk * d * n;
+        const float* qh = q + h * d;
+        for (int i = 0; i < d; i++) rm += qh[i] * scale * rt[(size_t)i * n + t];
+        s_all[idx] += ck_arr[h] + rm;
+    } else {
+        int te = t - n;
+        float a = 0.f;
+        for (int i = 0; i < d; i++)
+            a += q[h * d + i] * scale * kx[((size_t)hk * n_e + te) * d + i];
+        s_all[idx] = a;
+    }
+}
+
+
+__global__ void k_cmass(const float* probs, float* cmass, int n, int m) {
+    int h = threadIdx.x;
+    float cm = 0.f;
+    for (int t = 0; t < n; t++) cm += probs[(size_t)h * m + t];
+    cmass[h] = cm;
+}
 static float* dcopy(const float* h, size_t n) {
     float* p; CK(cudaMalloc(&p, n * 4)); CK(cudaMemcpy(p, h, n * 4, cudaMemcpyHostToDevice));
     return p;
@@ -342,6 +422,7 @@ int main(int argc, char** argv) {
         }
     }
     printf("proto: H_q=%d d=%d r_layer=%d caps=%zu\n", H_q, d, r_layer, caps.size());
+    cublasHandle_t cublas; cublasCreate(&cublas);
     float scale = 1.4426950408889634f / sqrtf((float)d);
 
     int npass = 0, ncap = 0;
@@ -371,6 +452,8 @@ int main(int argc, char** argv) {
         float* du; CK(cudaMalloc(&du, (size_t)H_q * r_layer * 4));
         float* dcm; CK(cudaMalloc(&dcm, H_q * 4));
         float* dout; CK(cudaMalloc(&dout, (size_t)H_q * d * 4));
+        float* dropeT; CK(cudaMalloc(&dropeT, (size_t)n * H_kv * d * 4));
+        float* dck; CK(cudaMalloc(&dck, H_q * 4));
 
         cudaEvent_t ev[10];
         for (int i = 0; i < 10; i++) cudaEventCreate(&ev[i]);
@@ -383,16 +466,24 @@ int main(int argc, char** argv) {
             cudaEventRecord(ev[2]);
             k_qfold<<<(H_q * r_layer + 255) / 256, 256>>>(dq, dWK, dsK, dqh, H_q, g, d, r_layer);
             cudaEventRecord(ev[3]);
-            k_scores_tiled<<<(n + BT - 1) / BT, 256>>>(dqh, dzsl, dq, dcK, drope, dkx, ds,
-                                                     H_q, g, d, r_layer, n, n_e, scale);
+            k_ropeT<<<(n * H_kv * d + 255) / 256, 256>>>(drope, dropeT, n, H_kv, d);
+            k_ckfold<<<(H_q + 31) / 32, 32>>>(dq, dcK, dck, H_q, g, d);
+            gemm_scores(cublas, dzord, dqh, ds, n, H_q, r_layer, m, 0);
+            k_epilogue<<<(H_q * m + 255) / 256, 256>>>(ds, dq, dck, dropeT, dkx, scale,
+                                                       H_q, g, d, n, n_e, m);
             cudaEventRecord(ev[4]);
             k_softmax<<<H_q, 256>>>(ds, H_q, m);
             cudaEventRecord(ev[5]);
             cudaEventRecord(ev[6]);
-            k_uacc_tiled<<<r_layer / RC2, 256>>>(ds, dzsl, du, dcm, H_q, r_layer, n, m);
+            gemm_uacc(cublas, dzord, ds, du, n, H_q, r_layer, m);
+            k_cmass<<<1, 32>>>(ds, dcm, n, m);
             cudaEventRecord(ev[7]);
-            k_output<<<(H_q * d + 255) / 256, 256>>>(du, dWV, dsV, dcV, dcm, ds, dvx, dout,
-                                                     H_q, g, d, r_layer, n, n_e, m);
+            CK(cudaMemsetAsync(dout, 0, (size_t)H_q * d * 4));
+            dim3 og((H_q * d + 255) / 256, 8);
+            k_output<<<og, 256>>>(du, dWV, dsV, dcV, dcm, ds, dvx, dout,
+                                  H_q, g, d, r_layer, n, n_e, m);
+            k_outfinal<<<(H_q * d + 255) / 256, 256>>>(dout, dsV, dcV, dcm, ds, dvx,
+                                                       H_q, g, d, n, n_e, m);
             cudaEventRecord(ev[8]);
         };
         run();
@@ -430,7 +521,7 @@ int main(int argc, char** argv) {
         cudaFree(dq); cudaFree(dzp); cudaFree(dkx); cudaFree(dvx); cudaFree(drope);
         cudaFree(dWK); cudaFree(dWV); cudaFree(dsK); cudaFree(dsV); cudaFree(dcK); cudaFree(dcV);
         cudaFree(dzsl); cudaFree(dzord); cudaFree(dqh); cudaFree(ds); cudaFree(du);
-        cudaFree(dcm); cudaFree(dout);
+        cudaFree(dcm); cudaFree(dout); cudaFree(dropeT); cudaFree(dck);
     }
     printf("PROTO-%s worst=%.3e %d/%d\n", npass == ncap && ncap ? "OK" : "FAIL", worst, npass, ncap);
     return npass == ncap && ncap ? 0 : 1;
