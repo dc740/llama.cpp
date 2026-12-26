@@ -248,6 +248,65 @@ extern "C" __global__ void k_scores_tiled(
     }
 }
 
+
+// tiled pass2: u[h, r] = sum_t p[h,t] * z[t,r] — GEMM [H_q, n] x [n, r_layer].
+// block per r-chunk of RC vars; loop t in tiles of BT; shared-unpack z tile.
+#define RC2 64
+__global__ void k_uacc_tiled(const float* probs, const uint8_t* zsl, float* u, float* cmass,
+                             int H_q, int r_layer, int n, int m) {
+    __shared__ float zs[BT][RC2 + 1];
+    __shared__ float ps[32][BT + 1];
+    int r0 = blockIdx.x * RC2;
+    int half = r_layer / 2;
+    int tid = threadIdx.x;
+    // outputs per block: 32h x 64r = 2048; 256 threads -> 8 outputs each
+    float acc[8];
+    for (int k = 0; k < 8; k++) acc[k] = 0.f;
+    for (int t0 = 0; t0 < n; t0 += BT) {
+        // load+unpack z tile [BT, RC2]: 32x64/2 bytes packed
+        for (int e = tid; e < BT * RC2; e += 256) {
+            int tt = e / RC2, rr = e % RC2;
+            int t = t0 + tt;
+            int j = r0 + rr;
+            float v = 0.f;
+            if (t < n && j < r_layer) {
+                int byteidx = (j < half) ? j : (j - half);
+                uint8_t b = zsl[(size_t)t * half + byteidx];
+                v = (float)(((j < half) ? (b & 15) : (b >> 4)) * 2 - 15);
+            }
+            zs[tt][rr] = v;
+        }
+        // load probs chunk [32, BT]
+        for (int e = tid; e < 32 * BT; e += 256) {
+            int h = e / BT, tt = e % BT;
+            int t = t0 + tt;
+            ps[h][tt] = (t < n) ? probs[(size_t)h * m + t] : 0.f;
+        }
+        __syncthreads();
+        for (int k = 0; k < 8; k++) {
+            int o = tid + k * 256;
+            if (o >= 32 * RC2) break;
+            int h = o / RC2, rr = o % RC2;
+            float a = acc[k];
+            int tmax = min(BT, n - t0);
+            for (int tt = 0; tt < tmax; tt++) a += ps[h][tt] * zs[tt][rr];
+            acc[k] = a;
+        }
+        __syncthreads();
+    }
+    for (int k = 0; k < 8; k++) {
+        int o = tid + k * 256;
+        if (o >= 32 * RC2) break;
+        int h = o / RC2, rr = o % RC2;
+        if (r0 + rr < r_layer) u[(size_t)h * r_layer + r0 + rr] = acc[k];
+    }
+    if (blockIdx.x == 0 && tid < 32) {
+        float cm = 0.f;
+        for (int t = 0; t < n; t++) cm += probs[(size_t)tid * m + t];
+        cmass[tid] = cm;
+    }
+}
+
 static float* dcopy(const float* h, size_t n) {
     float* p; CK(cudaMalloc(&p, n * 4)); CK(cudaMemcpy(p, h, n * 4, cudaMemcpyHostToDevice));
     return p;
@@ -313,17 +372,28 @@ int main(int argc, char** argv) {
         float* dcm; CK(cudaMalloc(&dcm, H_q * 4));
         float* dout; CK(cudaMalloc(&dout, (size_t)H_q * d * 4));
 
+        cudaEvent_t ev[10];
+        for (int i = 0; i < 10; i++) cudaEventCreate(&ev[i]);
         auto run = [&]() {
+            cudaEventRecord(ev[0]);
             k_slice<<<n, 128>>>(dzp, dzsl, n, stride, g2, lc.s2, b2);
+            cudaEventRecord(ev[1]);
             int nb = (n * (r_layer / 2) + 255) / 256;
             k_unpack<<<nb, 256>>>(dzsl, dzord, n, r_layer);
+            cudaEventRecord(ev[2]);
             k_qfold<<<(H_q * r_layer + 255) / 256, 256>>>(dq, dWK, dsK, dqh, H_q, g, d, r_layer);
+            cudaEventRecord(ev[3]);
             k_scores_tiled<<<(n + BT - 1) / BT, 256>>>(dqh, dzsl, dq, dcK, drope, dkx, ds,
                                                      H_q, g, d, r_layer, n, n_e, scale);
+            cudaEventRecord(ev[4]);
             k_softmax<<<H_q, 256>>>(ds, H_q, m);
-            k_uacc<<<(H_q * r_layer + 255) / 256, 256>>>(ds, dzord, du, dcm, H_q, r_layer, n, m);
+            cudaEventRecord(ev[5]);
+            cudaEventRecord(ev[6]);
+            k_uacc_tiled<<<r_layer / RC2, 256>>>(ds, dzsl, du, dcm, H_q, r_layer, n, m);
+            cudaEventRecord(ev[7]);
             k_output<<<(H_q * d + 255) / 256, 256>>>(du, dWV, dsV, dcV, dcm, ds, dvx, dout,
                                                      H_q, g, d, r_layer, n, n_e, m);
+            cudaEventRecord(ev[8]);
         };
         run();
         CK(cudaDeviceSynchronize());
@@ -351,6 +421,11 @@ int main(int argc, char** argv) {
             double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
             printf("  bench %s: %.3f ms/step/layer (n=%d) -> x36 layers = %.1f ms/step, %.0f tok/s attn-only ceiling\n",
                    c.tag.c_str(), ms, n, ms * 36, 1000.0 / (ms * 36));
+            const char* names[7] = {"slice", "unpack", "qfold", "scores", "softmax", "uacc", "output"};
+            for (int i = 0; i < 7; i++) {
+                float em; cudaEventElapsedTime(&em, ev[i], ev[i + 1]);
+                printf("    %-8s %.3f ms\n", names[i], em);
+            }
         }
         cudaFree(dq); cudaFree(dzp); cudaFree(dkx); cudaFree(dvx); cudaFree(drope);
         cudaFree(dWK); cudaFree(dWV); cudaFree(dsK); cudaFree(dsV); cudaFree(dcK); cudaFree(dcV);
