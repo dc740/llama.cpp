@@ -616,27 +616,57 @@ def repeat_tail(ids: torch.Tensor, n: int, rng: np.random.Generator) -> torch.Te
 
 
 @torch.no_grad()
-def loss_only(model, pair, wh, idxs, ids, pos, sinks: int = 4, window: int = 128):
-    """KL of the student vs teacher without gradients, plus at_limit fraction.
-    used for held-out validation."""
-    kds, vds = {}, {}
-    xs, kvs = capture_hidden(model, ids, pos)
-    T = len(ids)
-    for l in range(wh.L):
+def loss_only(model, pair, wh, idxs, ids, pos, window=WINDOW, start: int = 0):
+    """no-grad student KL vs teacher + at_limit fraction (codes pinned at +-15).
+    start: only score positions >= start (used for the repeat tail)."""
+    T = ids.shape[0]
+    L = len(pair.E)
+    xs, ht = capture_hidden(model, ids, pos)
+    ys = []
+    for l in range(L):
         k, v = qwen3_kv_from_hidden(model, l, xs[l], pos)
         y = layer_target(k, v, pos, wh.mu[l], wh.Lk[l], wh.Lv[l],
                          wh.wk[l], wh.wv[l], wh.theta, wh.d)
-        kds[l], vds[l] = k, v
-    ys = [layer_target(kds[l], vds[l], pos, wh.mu[l], wh.Lk[l], wh.Lv[l],
-                       wh.wk[l], wh.wv[l], wh.theta, wh.d) - wh.c[l][None, :]
-          for l in range(wh.L)]
-    h = torch.zeros(T, pair.r, device=ids.device if hasattr(ids, 'device') else 'cpu')
-    for l in range(wh.L):
-        h.index_add_(1, idxs[l], ys[l] @ pair.E[l])
+        ys.append(y - (wh.c[l] if wh.c is not None else 0))
+    h = pair.encode(ys, idxs)
     z = quantize_odd(h, pair.levels)
-    # decode per layer, build student pass, compare logits — simplified: reuse train_step pieces
-    # (validation-frequency is low, so cost is acceptable)
-    return None  # placeholder — implemented in full train loop iteration
+    at_limit = float((z.abs() == pair.levels - 1).float().mean())
+    kds, vds = [], []
+    for l in range(L):
+        k, v = whiten_decode(l, z.bfloat16().float(), pair, idxs, wh, pos)
+        kds.append(k); vds.append(v)
+    hs = student_hidden(model, ids, pos, kds, vds)
+    lo = max(window, start)
+    n = len(hs) - lo
+    loss = 0.0
+    for i in range(lo, len(hs), 512):
+        lt = model.lm_head(ht[i:i+512]).float().log_softmax(-1)
+        ls = model.lm_head(hs[i:i+512]).float().log_softmax(-1)
+        loss += float(torch.nn.functional.kl_div(ls, lt, log_target=True,
+                                                 reduction="sum")) / n
+    return loss, at_limit
+
+
+def held_out(model, pair, wh, idxs, src: list, n: int = 12, device='cpu'):
+    """fixed validation: mean KL over n held sequences (never-trained tail
+    region) + repeats KL on the copy-forced tail of 6 more + at_limit."""
+    rng = np.random.default_rng(1)
+    T = T_SEQ if len(src[0]) > T_SEQ + HELD else min(2048, len(src[0]) - HELD - 1)
+    r = []
+    for i in range(n):
+        ids, pos = sample_seq(src, i, rng, T, held=True, device=device)
+        r.append(loss_only(model, pair, wh, idxs, ids, pos))
+    rng2 = np.random.default_rng(2)
+    copy_kl = []
+    for i in range(6):
+        ids, pos = sample_seq(src, i, rng2, T, held=True, device=device)
+        rep = repeat_tail(ids, min(REPEAT, T // 4), rng2)
+        copy_kl.append(loss_only(model, pair, wh, idxs, rep, pos,
+                                 start=T - min(REPEAT, T // 4))[0])
+    return {'kl': round(float(np.mean([x[0] for x in r])), 4),
+            'repeats': round(float(np.mean(copy_kl)), 4),
+            'at_limit': round(float(np.mean([x[1] for x in r])), 4)}
+
 
 
 def train_loop(model, pair, wh, idxs, src: list, steps: int, lr: float, total: int,
@@ -689,3 +719,118 @@ def train_loop(model, pair, wh, idxs, src: list, steps: int, lr: float, total: i
             if ckpt_fn:
                 ckpt_fn(pair, step)
     return curve
+
+
+# ---------- full whitening frame (query/value metric weighted) ----------
+
+def sqrt_metric(A: torch.Tensor, floor: float = 1e-4):
+    """symmetric root: ||r||_A^2 = ||r L||^2. floor keeps L invertible."""
+    lam, U = torch.linalg.eigh(A.double())
+    lam = lam.clamp_min(floor * lam.mean())
+    L = (U * lam.sqrt()) @ U.T
+    Li = (U / lam.sqrt()) @ U.T
+    return L.float(), Li.float()
+
+
+def value_metric_qwen3(model, layer: int):
+    """per-kv-head metric: value error reaches residual stream through o_proj
+    of every query head in the group. returns [H_kv, d, d] normalized."""
+    attn = model.model.layers[layer].self_attn
+    H_q = attn.q_proj.weight.shape[0] // attn.head_dim
+    H_kv = attn.k_proj.weight.shape[0] // attn.head_dim
+    G = H_q // H_kv
+    d = attn.head_dim
+    W = attn.o_proj.weight.float()  # [embd, H_q*d]
+    blocks = W.view(W.shape[0], H_kv, G, d)
+    A = torch.einsum('ohgd,ohge->hde', blocks, blocks)
+    return A * d / A.diagonal(dim1=-2, dim2=-1).sum(-1)[:, None, None]
+
+
+def rope_rotate(mu: torch.Tensor, pos: torch.Tensor, theta: float, d: int,
+                inv_freq: torch.Tensor = None):
+    """R_p mu at positions pos for per-head mu [H, d] -> [H, T, d],
+    HF rotate_half convention."""
+    if inv_freq is None:
+        inv_freq = 1.0 / (theta ** (torch.arange(0, d, 2, device=mu.device,
+                                                 dtype=torch.float32) / d))
+    inv = inv_freq.to(device=mu.device, dtype=torch.float32)
+    f = pos.float()[:, None] * inv[None]
+    cos, sin = torch.cat([f, f], -1).cos(), torch.cat([f, f], -1).sin()
+    m = mu.float()[:, None, :]
+    rot = torch.cat([-m[..., d // 2:], m[..., :d // 2]], -1)
+    return m * cos[None] + rot * sin[None]
+
+
+@torch.no_grad()
+def build_frame(model, wh: Whitening, ids_chunks: list, pos_chunks: list,
+                sinks: int = 4, device='cpu'):
+    """the full whitening frame: per-head query metric (E[qq^T]) and value
+    metric (o_proj geometry) sqrt roots, pre-rope mean keys, per-block scales
+    and column means. fills wh.Lk/Lv/Lik/Liv/mu/wk/wv/c in place."""
+    L = wh.L
+    H, d = wh.H, wh.d
+    g_q = model.config.num_attention_heads // H
+    # pass 1: collect keys/values/queries second moments
+    Sq = [torch.zeros(H, d, d, dtype=torch.float64) for _ in range(L)]
+    K_all = [[] for _ in range(L)]
+    V_all = [[] for _ in range(L)]
+    pos_all = []
+    for ids, pos in zip(ids_chunks, pos_chunks):
+        xs, _ = capture_hidden(model, ids, pos)
+        for l in range(L):
+            layer = model.model.layers[l].self_attn
+            x = xs[l].float()
+            k, v = qwen3_kv_from_hidden(model, l, xs[l], pos)
+            T = x.shape[0]
+            q = layer.q_proj(x.to(layer.q_proj.weight.dtype)).float()
+            q = q.view(T, H, g_q, d)  # [T, H_kv, g, d]
+            qf = q[sinks:]
+            Sq[l] += torch.einsum('nhgd,nhge->hde', qf, qf).double()
+            K_all[l].append(k[sinks:].float().cpu())
+            V_all[l].append(v[sinks:].float().cpu())
+        pos_all.append(pos[sinks:].cpu())
+    pos_cat = torch.cat(pos_all)
+    n_tot = len(pos_cat)
+    inv_freq = model.model.rotary_emb.inv_freq.detach().float().cpu()
+    wk_list, wv_list, c_list = [], [], []
+    for l in range(L):
+        kl = torch.cat(K_all[l], 0)
+        vl = torch.cat(V_all[l], 0)
+        # pre-rope mean: mu = mean_t(R_p^T k_t); inverse rotation = cos*k - rot*sin
+        mu = torch.zeros(H, d)
+        for i in range(0, len(kl), 8192):
+            p = pos_cat[i:i+8192]
+            kk = kl[i:i+8192].reshape(-1, H, d)  # [n, H, d]
+            # R_p rows: rotate each basis vector — equivalent: derotate keys by -p
+            # mu = mean over n of R_p^T k. R_p^T k computed by inverse rotation:
+            f = p.float()[:, None] * inv_freq[None]
+            cos, sin = torch.cat([f, f], -1).cos(), torch.cat([f, f], -1).sin()  # [n, d]
+            kh = kk.permute(1, 0, 2)  # [H, n, d]
+            rot = torch.cat([-kh[..., d//2:], kh[..., :d//2]], -1)
+            # inverse rotation: cos*k - sin*rot(half-sign-flipped)
+            mu += (kh * cos[None] - rot * sin[None]).sum(1)
+        mu /= n_tot
+        wh.mu[l] = mu.to(device)
+        Ak = (Sq[l] / (n_tot * g_q)).float()
+        Av = value_metric_qwen3(model, l)
+        Lk = [sqrt_metric(Ak[h]) for h in range(H)]
+        Lv = [sqrt_metric(Av[h]) for h in range(H)]
+        wh.Lk[l] = torch.stack([x[0] for x in Lk]).to(device)
+        wh.Lv[l] = torch.stack([x[0] for x in Lv]).to(device)
+        wh.Lik[l] = torch.stack([x[1] for x in Lk]).to(device)
+        wh.Liv[l] = torch.stack([x[1] for x in Lv]).to(device)
+        # scales + column means in whitened space
+        kk = kl.reshape(-1, H, d).permute(1, 0, 2)  # [H, n, d]
+        k0 = kk - rope_rotate(mu, pos_cat, wh.theta, d, inv_freq)
+        yk = torch.einsum('hnd,hde->hne', k0, wh.Lk[l].cpu()).permute(1, 0, 2).reshape(n_tot, -1)
+        vv = vl.reshape(-1, H, d).permute(1, 0, 2)
+        yv = torch.einsum('hnd,hde->hne', vv, wh.Lv[l].cpu()).permute(1, 0, 2).reshape(n_tot, -1)
+        wk = float(1.0 / (yk - yk.mean(0)).pow(2).sum(1).mean().sqrt())
+        wv = float(1.0 / (yv - yv.mean(0)).pow(2).sum(1).mean().sqrt())
+        wk_list.append(wk); wv_list.append(wv)
+        c_list.append(torch.cat([yk.mean(0) * wk, yv.mean(0) * wv]))
+        del kl, vl, kk, k0, yk, vv, yv
+    wh.wk = wk_list
+    wh.wv = wv_list
+    wh.c = [c.to(device) for c in c_list]
+    return wh
