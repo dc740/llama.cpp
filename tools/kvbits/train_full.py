@@ -27,6 +27,7 @@ def main():
     ap.add_argument('--out', required=True)
     ap.add_argument('--resume', default='')
     ap.add_argument('--device', default='cuda')
+    ap.add_argument('--attn-dtype', default='auto', choices=['auto', 'fp32', 'bf16'])
     ap.add_argument('--threads', type=int, default=16)
     a = ap.parse_args()
     total = a.total or a.steps
@@ -40,6 +41,13 @@ def main():
     from train_codec import register_fp32mem_attention
     register_fp32mem_attention()
     dev = a.device
+    if a.device == 'cuda':
+        from train_codec import configure_attention, probe_attention_dtype
+        adt = {'fp32': torch.float32, 'bf16': torch.bfloat16}.get(a.attn_dtype)
+        if adt is None:
+            adt = probe_attention_dtype(torch.device('cuda'))
+        configure_attention(adt)
+        print(f'attention io dtype: {adt}', flush=True)
     print(f'loading {a.model}...', flush=True)
     tok = AutoTokenizer.from_pretrained(a.model)
     model = AutoModelForCausalLM.from_pretrained(

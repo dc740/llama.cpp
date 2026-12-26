@@ -210,20 +210,22 @@ def student_attention(model, l: int, x: torch.Tensor, pos: torch.Tensor,
     rep = H_q // H_kv
     kh4 = kh4.repeat_interleave(rep, 1)
     vh4 = vh4.repeat_interleave(rep, 1)
-    # fp32 + mem-efficient backend: on Pascal bf16 forces the math backend,
-    # which materializes [H, T, T] fp32 — fatal at T=8192. mem-efficient fp32
-    # never materializes. fall back to whatever works elsewhere.
+    # attention io dtype is platform-dependent: Pascal sm61 needs fp32 to unlock
+    # the mem-efficient kernel (bf16 falls to math backend, materializing
+    # [H,T,T] fp32 — fatal at scale); ROCm/RDNA runs bf16 natively at half
+    # the memory with tensor cores. ATTN_DTYPE set by configure_attention().
+    adt = ATTN_DTYPE
     if qh4.is_cuda:
         from torch.nn.attention import sdpa_kernel, SDPBackend
         try:
             with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION]):
-                o = F.scaled_dot_product_attention(qh4.float(), kh4.float(), vh4.float(), is_causal=True,
+                o = F.scaled_dot_product_attention(qh4.to(adt), kh4.to(adt), vh4.to(adt), is_causal=True,
                                                    scale=attn.scaling if hasattr(attn, 'scaling') else None)
         except RuntimeError:
-            o = F.scaled_dot_product_attention(qh4.float(), kh4.float(), vh4.float(), is_causal=True,
+            o = F.scaled_dot_product_attention(qh4.to(adt), kh4.to(adt), vh4.to(adt), is_causal=True,
                                                scale=attn.scaling if hasattr(attn, 'scaling') else None)
     else:
-        o = F.scaled_dot_product_attention(qh4.float(), kh4.float(), vh4.float(), is_causal=True,
+        o = F.scaled_dot_product_attention(qh4.to(adt), kh4.to(adt), vh4.to(adt), is_causal=True,
                                            scale=attn.scaling if hasattr(attn, 'scaling') else None)
     o = o[0].transpose(0, 1).reshape(T, -1).to(attn.o_proj.weight.dtype)
     return attn.o_proj(o)
@@ -891,6 +893,34 @@ def build_frame(model, wh: Whitening, ids_chunks: list, pos_chunks: list,
     return wh
 
 
+# ---------- attention dtype configuration ----------
+# fp32: required on Pascal (sm61) — bf16 has no mem-efficient kernel there.
+# bf16: correct on ROCm/RDNA — native mem-efficient/flash paths, half memory.
+ATTN_DTYPE = torch.float32
+
+
+def configure_attention(dtype):
+    global ATTN_DTYPE
+    ATTN_DTYPE = dtype
+
+
+def probe_attention_dtype(device) -> torch.dtype:
+    """bf16 if the mem-efficient backend accepts it on this device, else fp32.
+    probes once with a small causal GQA-shaped input."""
+    if not torch.cuda.is_available():
+        return torch.float32
+    from torch.nn.attention import sdpa_kernel, SDPBackend
+    q = torch.randn(1, 4, 64, 128, device=device, dtype=torch.bfloat16)
+    k = torch.randn(1, 4, 64, 128, device=device, dtype=torch.bfloat16)
+    v = torch.randn(1, 4, 64, 128, device=device, dtype=torch.bfloat16)
+    try:
+        with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION]):
+            F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        return torch.bfloat16
+    except RuntimeError:
+        return torch.float32
+
+
 # ---------- transformers attention hook: fp32 mem-efficient ----------
 # On Pascal sm61 the bf16 path falls to the math backend, materializing
 # [H,T,T] fp32 — 8.6GB per layer at T=8192. fp32 inputs unlock the
@@ -902,7 +932,8 @@ def fp32mem_attention_forward(module, query, key, value, attention_mask,
     is_causal = query.shape[2] > 1 and attention_mask is None
     qdtype = query.dtype
     o = torch.nn.functional.scaled_dot_product_attention(
-        query.float(), key.float(), value.float(), attn_mask=attention_mask,
+        query.to(ATTN_DTYPE), key.to(ATTN_DTYPE), value.to(ATTN_DTYPE),
+        attn_mask=attention_mask,
         dropout_p=dropout, is_causal=is_causal, scale=scaling,
         enable_gqa=(query.shape[1] != key.shape[1]))
     return o.transpose(1, 2).contiguous().to(qdtype), None
