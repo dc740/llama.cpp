@@ -376,3 +376,146 @@ def calibrate_whitening(model, wh: Whitening, ids_list: list, device):
         cnt += T
     wh.c = [(tsum[l] / cnt).to(device) for l in range(L)]
     return wh
+
+
+def band_slices(L: int, r: int, r_layer: int, g: int = 0, cyclic: bool = False):
+    """per-layer code slice (g, start_l, b): layer l reads global [0,g) plus
+    local band [start, start+b) wrapping mod (r-g) if cyclic. 64-aligned."""
+    if r_layer >= r:
+        return [(r, r, 0)] * L
+    b = r_layer - g
+    local_len = r - g
+    span = local_len - b
+    assert g % 64 == 0 and b % 64 == 0 and span >= 0
+    if cyclic:
+        return [(g, g + (round(l * local_len / max(1, L) / 64) * 64) % local_len, b)
+                for l in range(L)]
+    return [(g, g + round(l * span / max(1, L - 1) / 64) * 64, b) for l in range(L)]
+
+
+def band_indices(slices, device, r: int = 0):
+    out = []
+    for g, s, b in slices:
+        parts = []
+        if g:
+            parts.append(torch.arange(0, g, device=device, dtype=torch.long))
+        if b:
+            if r > 0 and s + b > r:
+                local_len = r - g
+                parts.append(g + (torch.arange(s - g, s - g + b, device=device,
+                                               dtype=torch.long) % local_len))
+            else:
+                parts.append(torch.arange(s, s + b, device=device, dtype=torch.long))
+        out.append(torch.cat(parts))
+    return out
+
+
+def solve_spd(G: torch.Tensor, B: torch.Tensor, ridge: float = 1e-3):
+    """solve (G + ridge*mean(diag)*I) X = B via cholesky, fp64 in/out fp32."""
+    d = G.shape[0]
+    Gr = G + ridge * G.diagonal().mean() * torch.eye(d, dtype=G.dtype, device=G.device)
+    L = torch.linalg.cholesky(Gr)
+    return torch.cholesky_solve(B, L).float()
+
+
+UNIFORM_STEP = {2: 2.0, 4: 2.0, 16: 2.0}  # odd-level grids are step-2 by construction
+
+
+def quantize_odd(h: torch.Tensor, levels: int = 16) -> torch.Tensor:
+    top = levels - 1
+    return (2 * torch.round((h + top) / 2) - top).clamp(-top, top)
+
+
+@torch.no_grad()
+def start_band(model, wh: Whitening, ids_chunks: list, pos_chunks: list,
+               r: int, r_layer: int, g: int, levels: int = 16,
+               cyclic: bool = False, sinks: int = 4, device='cpu'):
+    """residual-PCA + exact ridge initializer (clean-room from oracle spec):
+    collect whitened targets over position-spanning chunks, factor residual
+    energy bucket-by-bucket into quantized codes, then exact joint least-squares
+    D per layer slice and scaled banded pseudo-inverse E. Returns (E_list, D_list, idxs, rel_err)."""
+    L = wh.L
+    D2 = 2 * wh.H * wh.d
+    slices = band_slices(L, r, r_layer, g, cyclic=cyclic)
+    idxs = band_indices(slices, torch.device(device), r=r)
+    # collect centred targets
+    Y0 = [[] for _ in range(L)]
+    for ids, pos in zip(ids_chunks, pos_chunks):
+        xs, _ = capture_hidden(model, ids, pos)
+        for l in range(L):
+            k, v = qwen3_kv_from_hidden(model, l, xs[l], pos)
+            y = layer_target(k, v, pos, wh.mu[l], wh.Lk[l], wh.Lv[l],
+                             wh.wk[l], wh.wv[l], wh.theta, wh.d)
+            y = y - wh.c[l][None, :]  # centre by column means
+            Y0[l].append(y[sinks:].float())
+    Y0 = [torch.cat(ys, 0) for ys in Y0]
+    Yres = [y.clone() for y in Y0]
+    N = len(Y0[0])
+    Z = torch.zeros(N, r, device=device)
+    gen = torch.Generator(device=device).manual_seed(0)
+    buckets = []
+    if g > 0:
+        buckets.append((0, g, list(range(L))))
+    step_b = 128 if r_layer < r else 256
+    if r_layer >= r:
+        buckets = [(0, r, list(range(L)))]
+    else:
+        for c0 in range(g, r, step_b):
+            k = min(step_b, r - c0)
+            act = [l for l in range(L) if bool((idxs[l] == c0).any())]
+            if act:
+                buckets.append((c0, k, act))
+    for c0, k, act in buckets:
+        qdim = min(N, k + 32)
+        Q = torch.zeros(N, qdim, device=device)
+        for l in act:
+            Om = torch.randn(D2, qdim, device=device, generator=gen)
+            Q.add_(Yres[l] @ Om)
+        Q = torch.linalg.qr(Q)[0]
+        for _ in range(2):
+            Qn = torch.zeros_like(Q)
+            for l in act:
+                Bl = Yres[l].T @ Q
+                Qn.add_(Yres[l] @ Bl)
+            Q = torch.linalg.qr(Qn)[0]
+        B_cat = torch.cat([Yres[l].T @ Q for l in act], 0)
+        _, Sval, Vh = torch.linalg.svd(B_cat, full_matrices=False)
+        u = Q @ (Vh[:k].T * Sval[:k])
+        step = 2.0 * u.std(0).clamp_min(1e-12)
+        zb = (2 * torch.floor(u / step + levels / 2).clamp(0, levels - 1)
+              - (levels - 1))
+        Z[:, c0:c0 + k] = zb
+        Gsub = (zb.T @ zb).double()
+        for l in act:
+            Dl = solve_spd(Gsub, (zb.T @ Yres[l]).double())
+            Yres[l] = Yres[l] - zb @ Dl
+    # final exact joint least-squares D per layer slice + scaled banded pinv E
+    D_list = []
+    G_all = torch.zeros(r, r, dtype=torch.float64, device=device)
+    for l in range(L):
+        Zl = Z[:, idxs[l]]
+        Dl = solve_spd((Zl.T @ Zl).double(), (Zl.T @ Y0[l]).double())
+        D_list.append(Dl)
+        G_all[idxs[l][:, None], idxs[l]] += (Dl @ Dl.T).double()
+    G_all += 1e-3 * G_all.diagonal().mean() * torch.eye(r, dtype=torch.float64, device=device)
+    G_inv = torch.cholesky_inverse(torch.linalg.cholesky(G_all))
+    E_list = [(D_list[l].double().T @ G_inv[idxs[l][:, None], idxs[l]]).float().contiguous()
+              for l in range(L)]
+    # scale E to use the full int4 range, requantize, refit D on quantized codes
+    H_hat = torch.zeros(N, r, device=device)
+    for l in range(L):
+        H_hat.index_add_(1, idxs[l], Y0[l] @ E_list[l])
+    sign = torch.where((Z * H_hat).sum(0) >= 0, 1.0, -1.0)
+    alpha = sign * Z.std(0) / H_hat.std(0).clamp_min(1e-8)
+    for l in range(L):
+        E_list[l].mul_(alpha[idxs[l]][None, :])
+    Z_dep = quantize_odd(H_hat * alpha[None, :], levels)
+    D_list = [solve_spd((Z_dep[:, idxs[l]].T @ Z_dep[:, idxs[l]]).double(),
+                        (Z_dep[:, idxs[l]].T @ Y0[l]).double()) for l in range(L)]
+    num = den = 0.0
+    for l in range(L):
+        y = Y0[l]
+        num += float((y - Z_dep[:, idxs[l]] @ D_list[l]).pow(2).sum())
+        den += float(y.pow(2).sum())
+    rel_err = (num / den) ** 0.5
+    return E_list, D_list, idxs, rel_err
