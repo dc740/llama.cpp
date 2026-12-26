@@ -210,11 +210,22 @@ def student_attention(model, l: int, x: torch.Tensor, pos: torch.Tensor,
     rep = H_q // H_kv
     kh4 = kh4.repeat_interleave(rep, 1)
     vh4 = vh4.repeat_interleave(rep, 1)
-    # bf16 throughout — production decode semantics (gradients flow through
-    # the cast fine; the codec reconstruction error dwarfs bf16 rounding)
-    o = F.scaled_dot_product_attention(qh4, kh4.bfloat16(), vh4.bfloat16(), is_causal=True,
-                                       scale=attn.scaling if hasattr(attn, 'scaling') else None)
-    o = o[0].transpose(0, 1).reshape(T, -1)
+    # fp32 + mem-efficient backend: on Pascal bf16 forces the math backend,
+    # which materializes [H, T, T] fp32 — fatal at T=8192. mem-efficient fp32
+    # never materializes. fall back to whatever works elsewhere.
+    if qh4.is_cuda:
+        from torch.nn.attention import sdpa_kernel, SDPBackend
+        try:
+            with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION]):
+                o = F.scaled_dot_product_attention(qh4.float(), kh4.float(), vh4.float(), is_causal=True,
+                                                   scale=attn.scaling if hasattr(attn, 'scaling') else None)
+        except RuntimeError:
+            o = F.scaled_dot_product_attention(qh4.float(), kh4.float(), vh4.float(), is_causal=True,
+                                               scale=attn.scaling if hasattr(attn, 'scaling') else None)
+    else:
+        o = F.scaled_dot_product_attention(qh4.float(), kh4.float(), vh4.float(), is_causal=True,
+                                           scale=attn.scaling if hasattr(attn, 'scaling') else None)
+    o = o[0].transpose(0, 1).reshape(T, -1).to(attn.o_proj.weight.dtype)
     return attn.o_proj(o)
 
 
@@ -334,8 +345,34 @@ def train_step(model, pair, wh, idxs, ids, pos, window=WINDOW):
         k, v = whiten_decode(l, zb, pair, idxs, wh, pos)
         kds.append(k); vds.append(v)
     hs = student_hidden(model, ids, pos, kds, vds)
-    # 4. KL loss past window, chunked through lm_head
-    return kl_loss(model, ht, hs, window)
+    # 4. KL past window with manual gradient injection — no logits graph
+    loss_val, g = kl_grad(model, ht, hs, window)
+    gfull = torch.cat([torch.zeros(window, g.shape[1], device=g.device), g], 0).to(hs.dtype)
+    hs.backward(gfull)
+    return loss_val
+
+def kl_grad(model, ht, hs, window, chunk=512):
+    """KL(teacher||student) mean past window AND its gradient wrt student
+    hidden, computed chunkwise with zero graph retention — the only way
+    T=8192 fits in 24GB: the autograd graph would retain [T, 151936] fp32
+    logits+softmax tensors (~5GB/copy) otherwise. dKL/dz = p_s - p_t chained
+    through lm_head. Returns (loss float, grad rows [T-window, embd])."""
+    n = len(hs) - window
+    g = torch.zeros(len(hs) - window, hs.shape[1], device=hs.device, dtype=torch.float32)
+    total = 0.0
+    with torch.no_grad():
+        W = model.lm_head.weight.float()
+        for i in range(window, len(hs), chunk):
+            zt = model.lm_head(ht[i:i+chunk]).float()
+            zs = model.lm_head(hs[i:i+chunk]).float()
+            pt, ps = zt.softmax(-1), zs.softmax(-1)
+            total += float((pt * (zt.log_softmax(-1) - zs.log_softmax(-1))).sum()) / n
+            dp = (ps - pt) / n
+            g[i-window:i-window+len(dp)] = (dp @ W).float()
+            del zt, zs, pt, ps, dp
+        del W
+    return total, g
+
 
 def kl_loss(model, ht, hs, window, chunk=512):
     """mean KL(teacher||student) at positions past window; hs keeps grad.
@@ -709,10 +746,9 @@ def train_loop(model, pair, wh, idxs, src: list, steps: int, lr: float, total: i
         ids, pos = sample_seq(src, step, rng, T, jump=pos_jump, device=device)
         if rep:
             ids = repeat_tail(ids, rep, rng2)
-        loss = train_step(model, pair, wh, idxs, ids, pos)
-        curve.append(float(loss))
+        loss_val = train_step(model, pair, wh, idxs, ids, pos)
+        curve.append(float(loss_val))
         step += 1
-        loss.backward()
         a = lr * min(1.0, step / 20) * (0.1 + 0.45 * (1 + np.cos(np.pi * step / total)))
         with torch.no_grad():
             for p, mi, si, ri in zip(params, m, s2, rel):
