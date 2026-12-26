@@ -268,3 +268,70 @@ def rope_mean(mu, pos, theta, d):
     rot = torch.cat([-m[..., d // 2:], m[..., :d // 2]], -1)
     out = m * cos + rot * sin                                  # [H, T, d]
     return out.transpose(0, 1)                                 # [T, H, d]
+
+
+# ------------------------------------------------------------- training step
+class Whitening:
+    """frozen per-layer whitening state. First-bootstrappable version:
+    mu = per-head key means over calibration; L = identity; w = 1; c = target
+    column means. Proper covariance whitening is a later refinement — the
+    training/inference consistency is what correctness requires."""
+    def __init__(self, L, H_kv, d, theta, device):
+        self.L, self.H, self.d, self.theta = L, H_kv, d, theta
+        eye = torch.eye(d, device=device)[None].repeat(H_kv, 1, 1)
+        self.Lk = [eye.clone() for _ in range(L)]
+        self.Lv = [eye.clone() for _ in range(L)]
+        self.Lik = [eye.clone() for _ in range(L)]
+        self.Liv = [eye.clone() for _ in range(L)]
+        self.mu = [torch.zeros(H_kv, d, device=device) for _ in range(L)]
+        self.wk = [1.0] * L; self.wv = [1.0] * L
+        self.c = None  # [L, 2*H*d] column centers
+
+def whiten_decode(l, zb, pair, idxs, wh, pos):
+    """decode layer l from rounded shared code zb [T, r] back to post-rope
+    k/v [T, H_kv, d] — the student-pass readable form."""
+    band = zb[:, idxs[l].to(zb.device)]                       # [T, r_layer]
+    y = band @ pair.D[l]                                      # [T, 2*H*d]
+    if wh.c is not None:
+        y = y + wh.c[l]
+    D = wh.H * wh.d
+    k, v = untarget(y[:, :D], y[:, D:], pos, wh.mu[l], wh.Lik[l], wh.Liv[l],
+                    wh.wk[l], wh.wv[l], wh.theta, wh.d, wh.H)
+    return k, v
+
+def train_step(model, pair, wh, idxs, ids, pos, window=WINDOW):
+    """one full training step per TRAINING-SPEC. Returns (loss, backward-ready).
+    Caller zeroes grads and steps the optimizer."""
+    T = ids.shape[0]
+    L = len(pair.E)
+    # 1. teacher pass — capture hidden inputs + teacher hidden
+    xs, ht = capture_hidden(model, ids, pos)
+    # 2. encode: targets from post-rope k/v, centred, scattered, rounded
+    ys = []
+    for l in range(L):
+        k, v = qwen3_kv_from_hidden(model, l, xs[l], pos)
+        y = layer_target(k, v, pos, wh.mu[l], wh.Lk[l], wh.Lv[l],
+                         wh.wk[l], wh.wv[l], wh.theta, wh.d)
+        ys.append(y - (wh.c[l] if wh.c is not None else 0))
+    h = pair.encode(ys, idxs)
+    zb = pair.round_ste(h).bfloat16().float()
+    # 3. decode per layer -> student pass
+    kds, vds = [], []
+    for l in range(L):
+        k, v = whiten_decode(l, zb, pair, idxs, wh, pos)
+        kds.append(k); vds.append(v)
+    hs = student_hidden(model, ids, pos, kds, vds)
+    # 4. KL loss past window, chunked through lm_head
+    return kl_loss(model, ht, hs, window)
+
+def kl_loss(model, ht, hs, window, chunk=512):
+    """mean KL(teacher||student) at positions past window; hs keeps grad.
+    Returns scalar loss tensor."""
+    losses = []
+    n = len(hs) - window
+    for i in range(window, len(hs), chunk):
+        lt = model.lm_head(ht[i:i+chunk]).float().log_softmax(-1).detach()
+        ls = model.lm_head(hs[i:i+chunk]).float().log_softmax(-1)
+        losses.append(torch.nn.functional.kl_div(ls, lt, log_target=True,
+                                                 reduction="sum") / n)
+    return sum(losses)
