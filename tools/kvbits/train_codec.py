@@ -210,7 +210,9 @@ def student_attention(model, l: int, x: torch.Tensor, pos: torch.Tensor,
     rep = H_q // H_kv
     kh4 = kh4.repeat_interleave(rep, 1)
     vh4 = vh4.repeat_interleave(rep, 1)
-    o = F.scaled_dot_product_attention(qh4, kh4, vh4, is_causal=True,
+    # bf16 throughout — production decode semantics (gradients flow through
+    # the cast fine; the codec reconstruction error dwarfs bf16 rounding)
+    o = F.scaled_dot_product_attention(qh4, kh4.bfloat16(), vh4.bfloat16(), is_causal=True,
                                        scale=attn.scaling if hasattr(attn, 'scaling') else None)
     o = o[0].transpose(0, 1).reshape(T, -1)
     return attn.o_proj(o)
@@ -335,3 +337,42 @@ def kl_loss(model, ht, hs, window, chunk=512):
         losses.append(torch.nn.functional.kl_div(ls, lt, log_target=True,
                                                  reduction="sum") / n)
     return sum(losses)
+
+
+@torch.no_grad()
+def calibrate_whitening(model, wh: Whitening, ids_list: list, device):
+    """fill mu (per-head key means) and c (target column means) from
+    calibration token sequences. L stays identity in this version — covariance
+    whitening is a documented later refinement."""
+    L = wh.L
+    ksum = [torch.zeros(wh.H, wh.d, device=device) for _ in range(L)]
+    ysum = [0 for _ in range(L)]
+    cnt = 0
+    for ids in ids_list:
+        T = len(ids)
+        pos = torch.arange(T, device=device)
+        xs, _ = capture_hidden(model, ids, pos)
+        for l in range(L):
+            k, v = qwen3_kv_from_hidden(model, l, xs[l], pos)
+            km = k.float()  # mu candidate: raw post-rope mean (mu inside target
+            # removes rope-mean — the stored mu is the POSITION-ZERO mean key,
+            # rope_mean rotates it per position)
+            ksum[l] += km.sum(0)
+        cnt += T
+    for l in range(L):
+        wh.mu[l] = (ksum[l] / cnt).to(device)
+    # second pass for target column means with mu in place
+    tsum = [None] * L
+    cnt = 0
+    for ids in ids_list:
+        T = len(ids)
+        pos = torch.arange(T, device=device)
+        xs, _ = capture_hidden(model, ids, pos)
+        for l in range(L):
+            k, v = qwen3_kv_from_hidden(model, l, xs[l], pos)
+            y = layer_target(k, v, pos, wh.mu[l], wh.Lk[l], wh.Lv[l],
+                             wh.wk[l], wh.wv[l], wh.theta, wh.d)
+            tsum[l] = y.sum(0) if tsum[l] is None else tsum[l] + y.sum(0)
+        cnt += T
+    wh.c = [(tsum[l] / cnt).to(device) for l in range(L)]
+    return wh
