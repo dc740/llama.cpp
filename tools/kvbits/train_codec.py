@@ -86,3 +86,56 @@ class CodecPair(torch.nn.Module):
     def decode(self, l: int, zb: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
         """layer l reads its band of the (rounded) shared code back to kv."""
         return zb[:, idx.to(zb.device)] @ self.D[l]
+
+
+# --------------------------------------------------------- position curriculum
+SINKS, WINDOW = 4, 128
+
+def positions(T: int, S_POS: int, rng, device, jump: bool = False) -> torch.Tensor:
+    """per spec: tokens at random offsets within [0, S_POS); half contiguous,
+    half with a gap jump so long-range positions are trained at 8k lengths."""
+    p = torch.arange(T, device=device)
+    if not jump:
+        p[SINKS:] += int(rng.integers(0, S_POS - T + 1))
+        return p
+    if rng.random() < 0.5:
+        gap = int(rng.integers(0, max(1, S_POS - T)))
+        half = T // 2
+        p[half:] += gap
+    else:
+        p[SINKS:] += int(rng.integers(0, S_POS - T + 1))
+    return p.clamp(max=S_POS - 1)
+
+# ---------------------------------------------------------------- data pipeline
+def python_tokens(tok, n: int, lib_root: str, cache_path: str,
+                  max_per_file: int = 4096) -> torch.Tensor:
+    """python source files under lib_root, deduped by content hash, in
+    path-hash order for determinism. Per TRAINING-SPEC data section."""
+    import glob, hashlib, os
+    import numpy as np
+    if os.path.exists(cache_path):
+        return torch.from_numpy(np.load(cache_path).astype(np.int64))
+    files = sorted(glob.glob(os.path.join(lib_root, "**", "*.py"), recursive=True),
+                   key=lambda f: hashlib.sha1(os.path.relpath(f, lib_root).encode()).hexdigest())
+    ids, seen = [], set()
+    for f in files:
+        try:
+            t = open(f, errors="ignore").read()
+        except OSError:
+            continue
+        key = hashlib.sha1(t.encode(errors="ignore")).hexdigest()
+        if len(t) < 500 or key in seen:
+            continue
+        seen.add(key)
+        ids += tok(t[:40_000])["input_ids"][:max_per_file]
+        if len(ids) >= n:
+            break
+    arr = np.array(ids[:n], dtype=np.int32)
+    np.save(cache_path, arr)
+    return torch.from_numpy(arr.astype(np.int64))
+
+def sample_batch(tokens: torch.Tensor, T: int, rng) -> torch.Tensor:
+    """random contiguous window of T tokens from the corpus."""
+    hi = len(tokens) - T - 1
+    start = int(rng.integers(0, max(1, hi)))
+    return tokens[start:start + T][None]
