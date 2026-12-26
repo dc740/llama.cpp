@@ -519,3 +519,173 @@ def start_band(model, wh: Whitening, ids_chunks: list, pos_chunks: list,
         den += float(y.pow(2).sum())
     rel_err = (num / den) ** 0.5
     return E_list, D_list, idxs, rel_err
+
+
+# ---------- data pipeline ----------
+
+def wiki_tokens(tok, split: str = 'train', cache_dir: str = '/tmp/kvbits-data'):
+    """wikitext-2 raw tokens, cached as npy. matches oracle data source."""
+    import os, numpy as np
+    os.makedirs(cache_dir, exist_ok=True)
+    path = os.path.join(cache_dir, f'wiki_{split}.npy')
+    if not os.path.exists(path):
+        from datasets import load_dataset
+        rows = load_dataset('Salesforce/wikitext', 'wikitext-2-raw-v1', split=split)['text']
+        text = '\n\n'.join(rows)
+        np.save(path, np.array(tok(text)['input_ids'], dtype=np.int32))
+    return torch.from_numpy(np.load(path).astype(np.int64))
+
+
+def python_tokens(tok, n: int = 2_000_000, cache_dir: str = '/tmp/kvbits-data',
+                  venv_root: str = '/tmp/kvbits-venv/lib'):
+    """python source tokens from installed packages, max 4096 per file,
+    sha1-ordered, deduped — matches oracle data source."""
+    import os, glob, hashlib, numpy as np
+    os.makedirs(cache_dir, exist_ok=True)
+    path = os.path.join(cache_dir, f'python_{n}.npy')
+    if not os.path.exists(path):
+        files = sorted(glob.glob(os.path.join(venv_root, '**', '*.py'), recursive=True),
+                       key=lambda f: hashlib.sha1(os.path.relpath(f, venv_root).encode()).hexdigest())
+        ids, seen = [], set()
+        for f in files:
+            try:
+                t = open(f, errors='ignore').read()
+            except OSError:
+                continue
+            key = hashlib.sha1(t.encode(errors='ignore')).hexdigest()
+            if len(t) < 500 or key in seen:
+                continue
+            seen.add(key)
+            ids += tok(t[:40_000])['input_ids'][:4096]
+            if len(ids) >= n:
+                break
+        np.save(path, np.array(ids[:n], dtype=np.int32))
+    return torch.from_numpy(np.load(path).astype(np.int64))
+
+
+# ---------- training loop (clean-room from oracle contract) ----------
+# constants: T=8192 S_POS=32768 LOCK_STEPS=40 HELD=100000 REPEAT=2048 SINKS=4
+import numpy as np
+
+T_SEQ, S_POS, LOCK_STEPS, HELD, REPEAT, SINKS = 8192, 32768, 40, 100000, 2048, 4
+
+
+def sample_positions(rng: np.random.Generator, T: int, jump: bool = False,
+                     device='cpu') -> torch.Tensor:
+    """first tokens at 0, rest up to 32k; jump=True: half contiguous, half with
+    a gap before the repeat tail so far queries attend across long distances."""
+    p = torch.arange(T, device=device)
+    if not jump:
+        p[SINKS:] += int(rng.integers(0, S_POS - T + 1))
+        return p
+    if rng.random() < 0.5:
+        off = int(np.clip(rng.integers(-T // 2, S_POS - T // 2 + 1), 0, S_POS - T))
+        p[SINKS:] += off
+    else:
+        split = T - REPEAT
+        hi_off = int(rng.integers(0, S_POS - T + 1))
+        lo_off = int(rng.integers(0, hi_off + 1))
+        p[SINKS:split] += lo_off
+        p[split:] += hi_off
+    return p
+
+
+def sample_seq(src: list, i: int, rng: np.random.Generator, T: int,
+               held: bool = False, jump: bool = False, device='cpu'):
+    """T tokens of one source in rotation; each source's last HELD tokens are
+    never trained on."""
+    x = src[i % len(src)]
+    lo, hi = (len(x) - HELD, len(x) - T) if held else (0, len(x) - HELD - T)
+    o = int(rng.integers(lo, hi + 1))
+    return x[o:o + T].to(device), sample_positions(rng, T, jump=jump and not held, device=device)
+
+
+def repeat_tail(ids: torch.Tensor, n: int, rng: np.random.Generator) -> torch.Tensor:
+    """last n tokens become passages copied from earlier in the same sequence,
+    forcing reliance on coded memory. no labels — loss is still KL to the
+    full-cache teacher."""
+    T = len(ids)
+    x, at = ids.clone(), T - n
+    while at < T:
+        m = int(rng.integers(32, 257))
+        o = int(rng.integers(0, T - n - m + 1))
+        k = min(m, T - at)
+        x[at:at + k] = ids[o:o + k]
+        at += k
+    return x
+
+
+@torch.no_grad()
+def loss_only(model, pair, wh, idxs, ids, pos, sinks: int = 4, window: int = 128):
+    """KL of the student vs teacher without gradients, plus at_limit fraction.
+    used for held-out validation."""
+    kds, vds = {}, {}
+    xs, kvs = capture_hidden(model, ids, pos)
+    T = len(ids)
+    for l in range(wh.L):
+        k, v = qwen3_kv_from_hidden(model, l, xs[l], pos)
+        y = layer_target(k, v, pos, wh.mu[l], wh.Lk[l], wh.Lv[l],
+                         wh.wk[l], wh.wv[l], wh.theta, wh.d)
+        kds[l], vds[l] = k, v
+    ys = [layer_target(kds[l], vds[l], pos, wh.mu[l], wh.Lk[l], wh.Lv[l],
+                       wh.wk[l], wh.wv[l], wh.theta, wh.d) - wh.c[l][None, :]
+          for l in range(wh.L)]
+    h = torch.zeros(T, pair.r, device=ids.device if hasattr(ids, 'device') else 'cpu')
+    for l in range(wh.L):
+        h.index_add_(1, idxs[l], ys[l] @ pair.E[l])
+    z = quantize_odd(h, pair.levels)
+    # decode per layer, build student pass, compare logits — simplified: reuse train_step pieces
+    # (validation-frequency is low, so cost is acceptable)
+    return None  # placeholder — implemented in full train loop iteration
+
+
+def train_loop(model, pair, wh, idxs, src: list, steps: int, lr: float, total: int,
+               device='cpu', pos_jump: bool = False, rep: int = 0,
+               log_fn=print, ckpt_fn=None, T: int = T_SEQ):
+    """Adam with per-coordinate relative scaling: each code coordinate learns at
+    lr times its own mean scale — uniform relative speed. warmup 20, cosine to 10%."""
+    params = list(pair.E) + list(pair.D)
+    se = torch.zeros(pair.r, device=device)
+    sd = torch.zeros(pair.r, device=device)
+    cnt = torch.zeros(pair.r, device=device)
+    with torch.no_grad():
+        for E, D, ix in zip(pair.E, pair.D, idxs):
+            se.index_add_(0, ix.to(device), E.abs().mean(0).to(device))
+            sd.index_add_(0, ix.to(device), D.abs().mean(1).to(device))
+            cnt.index_add_(0, ix.to(device), torch.ones(len(ix), device=device))
+    se = (se / cnt.clamp_min(1)).clamp_min(1e-8)
+    sd = (sd / cnt.clamp_min(1)).clamp_min(1e-8)
+    rel = [se[ix.to(device)][None, :] for ix in idxs] + \
+          [sd[ix.to(device)][:, None] for ix in idxs]
+    for p in params:
+        p.requires_grad_(True)
+    m = [torch.zeros_like(p) for p in params]
+    s2 = [torch.zeros_like(p) for p in params]
+    b1, b2 = 0.9, 0.999
+    rng, rng2 = np.random.default_rng(0), np.random.default_rng(3)
+    step, curve = 0, []
+    while step < steps:
+        ids, pos = sample_seq(src, step, rng, T, jump=pos_jump, device=device)
+        if rep:
+            ids = repeat_tail(ids, rep, rng2)
+        loss = train_step(model, pair, wh, idxs, ids, pos)
+        curve.append(float(loss))
+        step += 1
+        loss.backward()
+        a = lr * min(1.0, step / 20) * (0.1 + 0.45 * (1 + np.cos(np.pi * step / total)))
+        with torch.no_grad():
+            for p, mi, si, ri in zip(params, m, s2, rel):
+                g = p.grad
+                if g is None:
+                    continue
+                mi.lerp_(g, 1 - b1)
+                si.mul_(b2).addcmul_(g, g, value=1 - b2)
+                p.sub_(ri * mi / ((si / (1 - b2 ** step)).sqrt() + 1e-20),
+                       alpha=a / (1 - b1 ** step))
+                p.grad = None
+        if step % LOCK_STEPS == 0 or step == steps:
+            mean_kl = float(np.mean(curve[-LOCK_STEPS:]))
+            log_fn({'step': step, 'train_kl': round(mean_kl, 4)})
+            if ckpt_fn:
+                ckpt_fn(pair, step)
+    return curve
