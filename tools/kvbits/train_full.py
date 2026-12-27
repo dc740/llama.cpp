@@ -158,7 +158,7 @@ def main():
     pair.D = torch.nn.ParameterList(pair.D)
 
     src = [wiki, py]
-    step0 = {'step': start_step, **held_out(model, pair, wh, idxs, src, device=dev, T_eval=2048, n=4, n_rep=2)}
+    step0 = {'step': start_step, **held_out(model, pair, wh, idxs, src, device=dev, T_eval=2048, n=4, n_rep=2, codec_layers=codec_layers)}
     print('initial held_out:', step0, flush=True)
 
     def log_fn(d):
@@ -180,7 +180,7 @@ def main():
                        opt_state=resume_opt if a.resume else None,
                        codec_layers=codec_layers)
     print(f'training done in {(time.time()-t0)/3600:.1f}h', flush=True)
-    final = {'step': a.steps, **held_out(model, pair, wh, idxs, src, device=dev)}  # full T=8192 eval at end
+    final = {'step': a.steps, **held_out(model, pair, wh, idxs, src, device=dev, codec_layers=codec_layers)}  # full T=8192 eval at end
     print('final held_out:', final, flush=True)
     ckpt_fn(pair, a.steps)
     print('TRAIN-DONE', flush=True)

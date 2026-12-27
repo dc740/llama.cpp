@@ -681,15 +681,19 @@ def repeat_tail(ids: torch.Tensor, n: int, rng: np.random.Generator) -> torch.Te
 
 
 @torch.no_grad()
-def loss_only(model, pair, wh, idxs, ids, pos, window=WINDOW, start: int = 0):
+def loss_only(model, pair, wh, idxs, ids, pos, window=WINDOW, start: int = 0,
+              codec_layers=None):
     """no-grad student KL vs teacher + at_limit fraction (codes pinned at +-15).
     start: only score positions >= start (used for the repeat tail)."""
     T = ids.shape[0]
     L = len(pair.E)
+    use_codec = [True] * L if codec_layers is None else [l in codec_layers for l in range(L)]
     xs, ht = capture_hidden(model, ids, pos)
     ys = []
+    exact_kv = []
     for l in range(L):
         k, v = qwen3_kv_from_hidden(model, l, xs[l], pos)
+        exact_kv.append((k, v))
         y = layer_target(k, v, pos, wh.mu[l], wh.Lk[l], wh.Lv[l],
                          wh.wk[l], wh.wv[l], wh.theta, wh.d)
         ys.append(y - (wh.c[l] if wh.c is not None else 0))
@@ -698,7 +702,10 @@ def loss_only(model, pair, wh, idxs, ids, pos, window=WINDOW, start: int = 0):
     at_limit = float((z.abs() == pair.levels - 1).float().mean())
     kds, vds = [], []
     for l in range(L):
-        k, v = whiten_decode(l, z.bfloat16().float(), pair, idxs, wh, pos)
+        if use_codec[l]:
+            k, v = whiten_decode(l, z.bfloat16().float(), pair, idxs, wh, pos)
+        else:
+            k, v = exact_kv[l]
         kds.append(k); vds.append(v)
     hs = student_hidden(model, ids, pos, kds, vds)
     lo = max(window, start)
@@ -713,7 +720,8 @@ def loss_only(model, pair, wh, idxs, ids, pos, window=WINDOW, start: int = 0):
 
 
 def held_out(model, pair, wh, idxs, src: list, n: int = 12, device='cpu',
-             T_eval: int = 0, n_rep: int = 6):
+             T_eval: int = 0, n_rep: int = 6,
+             codec_layers=None):
     """fixed validation: mean KL over n held sequences (never-trained tail
     region) + repeats KL on the copy-forced tail of n_rep more + at_limit.
     T_eval caps eval length — full T=8192 costs minutes per sequence on P40."""
@@ -722,14 +730,14 @@ def held_out(model, pair, wh, idxs, src: list, n: int = 12, device='cpu',
     r = []
     for i in range(n):
         ids, pos = sample_seq(src, i, rng, T, held=True, device=device)
-        r.append(loss_only(model, pair, wh, idxs, ids, pos))
+        r.append(loss_only(model, pair, wh, idxs, ids, pos, codec_layers=codec_layers))
     rng2 = np.random.default_rng(2)
     copy_kl = []
     for i in range(n_rep):
         ids, pos = sample_seq(src, i, rng2, T, held=True, device=device)
         rep = repeat_tail(ids, min(REPEAT, T // 4), rng2)
         copy_kl.append(loss_only(model, pair, wh, idxs, rep, pos,
-                                 start=T - min(REPEAT, T // 4))[0])
+                                 start=T - min(REPEAT, T // 4), codec_layers=codec_layers)[0])
     return {'kl': round(float(np.mean([x[0] for x in r])), 4),
             'repeats': round(float(np.mean(copy_kl)), 4),
             'at_limit': round(float(np.mean([x[1] for x in r])), 4)}
