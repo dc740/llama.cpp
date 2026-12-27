@@ -54,7 +54,14 @@ def main():
         use_kernels=False).eval()
     for p in model.parameters():
         p.requires_grad_(False)
-    print(f'loaded in {time.time()-t0:.0f}s', flush=True)
+    # vision tower + projector are dead weight for text-only codec training:
+    # ~4GB bf16 of shard memory returned to the training budget
+    for attr in ('vision_tower', 'vision_adapter', 'vision_projection'):
+        mod = getattr(model.model, attr, None)
+        if mod is not None:
+            mod.to('cpu')
+    torch.cuda.empty_cache()
+    print(f'loaded in {time.time()-t0:.0f}s (vision offloaded)', flush=True)
     tok = AutoTokenizer.from_pretrained(a.model)
 
     tc = muse_text_config(model)

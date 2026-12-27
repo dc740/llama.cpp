@@ -379,14 +379,14 @@ def kl_grad(model, ht, hs, window, chunk=512):
     g = torch.zeros(len(hs) - window, hs.shape[1], device=hs.device, dtype=torch.float32)
     total = 0.0
     with torch.no_grad():
-        W = model.lm_head.weight.float()
+        W = model.lm_head.weight  # bf16 in place — fp32 copy is a 1.5-7GB bomb
         for i in range(window, len(hs), chunk):
-            zt = model.lm_head(ht[i:i+chunk]).float()
-            zs = model.lm_head(hs[i:i+chunk]).float()
+            zt = torch.nn.functional.linear(ht[i:i+chunk].to(W.dtype), W).float()
+            zs = torch.nn.functional.linear(hs[i:i+chunk].to(W.dtype), W).float()
             pt, ps = zt.softmax(-1), zs.softmax(-1)
             total += float((pt * (zt.log_softmax(-1) - zs.log_softmax(-1))).sum()) / n
             dp = (ps - pt) / n
-            g[i-window:i-window+len(dp)] = (dp @ W).float()
+            g[i-window:i-window+len(dp)] = (dp.to(W.dtype) @ W).float()
             del zt, zs, pt, ps, dp
         del W
     return total, g
@@ -529,8 +529,8 @@ def start_band_from_targets(Y0, L, H, d, r, r_layer, g, levels=16,
     slices = band_slices(L, r, r_layer, g, cyclic=cyclic)
     idxs = band_indices(slices, torch.device(device), r=r)
     act_all = list(range(L)) if active is None else sorted(active)
-    Yres = [y.clone() for y in Y0]  # fp16 storage — fp32 only in transients
-    N = len(Y0[0])
+    Yres = [y.clone() if torch.is_tensor(y) else None for y in Y0]  # fp16 storage — fp32 only in transients; hybrid: non-codec layers carry no data
+    N = len(Y0[act_all[0]])  # hybrid: layer 0 may carry no data
     Z = torch.zeros(N, r, device=device)
     gen = torch.Generator(device=device).manual_seed(0)
     buckets = []
@@ -575,7 +575,7 @@ def start_band_from_targets(Y0, L, H, d, r, r_layer, g, levels=16,
     for l in act_all:
         Zl = Z[:, idxs[l]]
         Dl = solve_spd((Zl.T @ Zl).double(), (Zl.T @ Y0[l].float()).double())
-        D_list.append(Dl)
+        D_list[l] = Dl
         G_all[idxs[l][:, None], idxs[l]] += (Dl @ Dl.T).double()
     G_all += 1e-3 * G_all.diagonal().mean() * torch.eye(r, dtype=torch.float64, device=device)
     G_inv = torch.cholesky_inverse(torch.linalg.cholesky(G_all))
