@@ -28,6 +28,7 @@ def main():
     ap.add_argument('--resume', default='')
     ap.add_argument('--device', default='cuda')
     ap.add_argument('--attn-dtype', default='auto', choices=['auto', 'fp32', 'bf16'])
+    ap.add_argument('--codec-layers', default='', help='comma-separated layer indices to codec; empty=all')
     ap.add_argument('--threads', type=int, default=16)
     a = ap.parse_args()
     total = a.total or a.steps
@@ -145,6 +146,10 @@ def main():
                    init_path)
         start_step = 0
 
+    codec_layers = None
+    if a.codec_layers:
+        codec_layers = [int(x) for x in a.codec_layers.split(',')]
+        print(f'codec layers subset: {len(codec_layers)} of {L}', flush=True)
     resume_opt = locals().get('resume_opt')
     for l in range(L):
         pair.E[l] = torch.nn.Parameter(pair.E[l].to(dev))
@@ -172,7 +177,8 @@ def main():
     curve = train_loop(model, pair, wh, idxs, src, steps=a.steps, lr=a.lr,
                        total=total, device=dev, pos_jump=a.pos_jump,
                        rep=a.repeat, log_fn=log_fn, ckpt_fn=ckpt_fn, T=a.seq_len, s_pos=a.s_pos,
-                       opt_state=resume_opt if a.resume else None)
+                       opt_state=resume_opt if a.resume else None,
+                       codec_layers=codec_layers)
     print(f'training done in {(time.time()-t0)/3600:.1f}h', flush=True)
     final = {'step': a.steps, **held_out(model, pair, wh, idxs, src, device=dev)}  # full T=8192 eval at end
     print('final held_out:', final, flush=True)

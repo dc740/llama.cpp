@@ -156,8 +156,10 @@ def capture_hidden(model, ids: torch.Tensor, pos: torch.Tensor) -> tuple:
     final hidden states after norm). Uses output_hidden_states."""
     out = model(ids[None], position_ids=pos[None], output_hidden_states=True,
                 use_cache=False)
-    hs = out.hidden_states  # tuple[L+1] of [1, T, n_embd]; hs[0]=embed, hs[l]=after layer l
-    return [h[0] for h in hs[:-1]], model.model.norm(hs[-1][0])
+    hs = out.hidden_states  # tuple[L+1]; hs[0]=embed, hs[l]=after layer l.
+    # transformers 5.x: hs[-1] is ALREADY final-normed (verified: lm_head(hs[-1])
+    # reproduces out.logits exactly). Applying norm again corrupts the teacher.
+    return [h[0] for h in hs[:-1]], hs[-1][0]
 
 def qwen3_kv_from_hidden(model, l: int, x: torch.Tensor, pos: torch.Tensor):
     """recompute post-rope k/v of layer l from its attention input x [T, n_embd]
@@ -325,32 +327,45 @@ def whiten_decode(l, zb, pair, idxs, wh, pos):
                     wh.wk[l], wh.wv[l], wh.theta, wh.d, wh.H)
     return k, v
 
-def train_step(model, pair, wh, idxs, ids, pos, window=WINDOW):
+def train_step(model, pair, wh, idxs, ids, pos, window=WINDOW,
+               codec_layers=None,
+               backward: bool = True):
     """one full training step per TRAINING-SPEC. Returns (loss, backward-ready).
-    Caller zeroes grads and steps the optimizer."""
+    Caller zeroes grads and steps the optimizer.
+    codec_layers: subset of layer indices whose K/V pass through codes;
+    other layers use exact K/V in the student (hybrid sliding/full wiring —
+    sliding layers are exact within their window at training T and never
+    interact with the codec). Default: all layers."""
     T = ids.shape[0]
     L = len(pair.E)
+    use_codec = [True] * L if codec_layers is None else [l in codec_layers for l in range(L)]
     # 1. teacher pass — capture hidden inputs + teacher hidden
     xs, ht = capture_hidden(model, ids, pos)
     # 2. encode: targets from post-rope k/v, centred, scattered, rounded
     ys = []
+    exact_kv = []
     for l in range(L):
         k, v = qwen3_kv_from_hidden(model, l, xs[l], pos)
+        exact_kv.append((k, v))
         y = layer_target(k, v, pos, wh.mu[l], wh.Lk[l], wh.Lv[l],
                          wh.wk[l], wh.wv[l], wh.theta, wh.d)
         ys.append(y - (wh.c[l] if wh.c is not None else 0))
     h = pair.encode(ys, idxs)
     zb = pair.round_ste(h).bfloat16().float()
-    # 3. decode per layer -> student pass
+    # 3. decode codec layers; exact k/v elsewhere -> student pass
     kds, vds = [], []
     for l in range(L):
-        k, v = whiten_decode(l, zb, pair, idxs, wh, pos)
+        if use_codec[l]:
+            k, v = whiten_decode(l, zb, pair, idxs, wh, pos)
+        else:
+            k, v = exact_kv[l]
         kds.append(k); vds.append(v)
     hs = student_hidden(model, ids, pos, kds, vds)
     # 4. KL past window with manual gradient injection — no logits graph
     loss_val, g = kl_grad(model, ht, hs, window)
-    gfull = torch.cat([torch.zeros(window, g.shape[1], device=g.device), g], 0).to(hs.dtype)
-    hs.backward(gfull)
+    if backward:
+        gfull = torch.cat([torch.zeros(window, g.shape[1], device=g.device), g], 0).to(hs.dtype)
+        hs.backward(gfull)
     return loss_val
 
 def kl_grad(model, ht, hs, window, chunk=512):
@@ -724,7 +739,8 @@ def held_out(model, pair, wh, idxs, src: list, n: int = 12, device='cpu',
 def train_loop(model, pair, wh, idxs, src: list, steps: int, lr: float, total: int,
                device='cpu', pos_jump: bool = False, rep: int = 0,
                log_fn=print, ckpt_fn=None, T: int = T_SEQ, s_pos: int = S_POS,
-               opt_state: dict = None):
+               opt_state: dict = None,
+               codec_layers: list = None):
     """Adam with per-coordinate relative scaling: each code coordinate learns at
     lr times its own mean scale — uniform relative speed. warmup 20, cosine to 10%."""
     params = list(pair.E) + list(pair.D)
@@ -755,7 +771,7 @@ def train_loop(model, pair, wh, idxs, src: list, steps: int, lr: float, total: i
         ids, pos = sample_seq(src, step, rng, T, jump=pos_jump, device=device, s_pos=s_pos)
         if rep and rep < T // 2:
             ids = repeat_tail(ids, rep, rng2)
-        loss_val = train_step(model, pair, wh, idxs, ids, pos)
+        loss_val = train_step(model, pair, wh, idxs, ids, pos, codec_layers=codec_layers)
         curve.append(float(loss_val))
         step += 1
         a = lr * min(1.0, step / 20) * (0.1 + 0.45 * (1 + np.cos(np.pi * step / total)))
