@@ -58,7 +58,7 @@ def main():
         out = model.generate(ids, max_new_tokens=20, do_sample=False,
                              past_key_values=cache)
     ans = tok.decode(out[0, ids.shape[1]:], skip_special_tokens=True)
-    retrieved = 'XJ9' in ans and 'purple' in ans
+    retrieved = 'XJ9-purple-42' in ans
     print(f'retrieval: {"PASS" if retrieved else "FAIL"} — answer: {ans[:80]!r}',
           flush=True)
 

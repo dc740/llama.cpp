@@ -269,20 +269,21 @@ def student_hidden(model, ids: torch.Tensor, pos: torch.Tensor,
 # - target layout: [k-block (H*d flattened) | v-block] per layer; center
 #   vector c subtracted columnwise before encoding, re-added at decode
 
-def layer_target(k, v, pos, mu, Lk, Lv, wk, wv, theta, d):
+def layer_target(k, v, pos, mu, Lk, Lv, wk, wv, theta, d, use_rope=True):
     """post-RoPE k/v [T, H, d] -> whitened target [T, 2*H*d] per contract."""
-    km = k.float() - rope_mean(mu, pos, theta, d)
+    km = k.float() - (rope_mean(mu, pos, theta, d) if use_rope else mu.float()[None])
     def side(x, Lm, w):
         y = torch.einsum("nhd,hde->nhe", x, Lm).reshape(len(x), -1)
         return y * w
     return torch.cat([side(km, Lk, wk), side(v.float(), Lv, wv)], 1)
 
-def untarget(blk_k, blk_v, pos, mu, Lik, Liv, wk, wv, theta, d, H):
+def untarget(blk_k, blk_v, pos, mu, Lik, Liv, wk, wv, theta, d, H, use_rope=True):
     """inverse of layer_target: blocks [T, H*d] -> post-RoPE k/v [T, H, d]."""
     def inv(blk, Li, w):
         y = (blk / w).view(len(blk), H, -1)
         return torch.einsum("nhe,hed->nhd", y, Li)
-    k = inv(blk_k, Lik, wk) + rope_mean(mu, pos, theta, d)
+    kmu = rope_mean(mu, pos, theta, d) if use_rope else mu.float()[None]
+    k = inv(blk_k, Lik, wk) + kmu
     return k, inv(blk_v, Liv, wv)
 
 def rope_mean(mu, pos, theta, d):
@@ -315,7 +316,7 @@ class Whitening:
         self.wk = [1.0] * L; self.wv = [1.0] * L
         self.c = None  # [L, 2*H*d] column centers
 
-def whiten_decode(l, zb, pair, idxs, wh, pos):
+def whiten_decode(l, zb, pair, idxs, wh, pos, use_rope=True):
     """decode layer l from rounded shared code zb [T, r] back to post-rope
     k/v [T, H_kv, d] — the student-pass readable form."""
     band = zb[:, idxs[l].to(zb.device)]                       # [T, r_layer]
@@ -324,7 +325,7 @@ def whiten_decode(l, zb, pair, idxs, wh, pos):
         y = y + wh.c[l]
     D = wh.H * wh.d
     k, v = untarget(y[:, :D], y[:, D:], pos, wh.mu[l], wh.Lik[l], wh.Liv[l],
-                    wh.wk[l], wh.wv[l], wh.theta, wh.d, wh.H)
+                    wh.wk[l], wh.wv[l], wh.theta, wh.d, wh.H, use_rope=use_rope)
     return k, v
 
 def train_step(model, pair, wh, idxs, ids, pos, window=WINDOW,

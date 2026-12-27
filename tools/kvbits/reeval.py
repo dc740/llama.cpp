@@ -29,17 +29,27 @@ fr = torch.load(a.frame, map_location='cpu', weights_only=False)
 L = len(sd['E'])
 H_kv, d, theta = 8, 128, 1e6
 wh = Whitening(L, H_kv, d, theta, a.device)
-wh.mu, wh.Lk, wh.Lv = [x.to(a.device) for x in fr['mu']], [x.to(a.device) for x in fr['Lk']], [x.to(a.device) for x in fr['Lv']]
-wh.Lik, wh.Liv = [x.to(a.device) for x in fr['Lik']], [x.to(a.device) for x in fr['Liv']]
-wh.wk, wh.wv, wh.c = fr['wk'], fr['wv'], fr['c']
+def dev_move(x):
+    if torch.is_tensor(x):
+        return x.to(a.device)
+    if isinstance(x, list):
+        return [dev_move(y) for y in x]
+    if isinstance(x, tuple):
+        return tuple(dev_move(y) for y in x)
+    return x
+
+wh.mu, wh.Lk, wh.Lv = dev_move(fr['mu']), dev_move(fr['Lk']), dev_move(fr['Lv'])
+wh.Lik, wh.Liv = dev_move(fr['Lik']), dev_move(fr['Liv'])
+wh.wk, wh.wv, wh.c = dev_move(fr['wk']), dev_move(fr['wv']), dev_move(fr['c'])
 
 kv_dim = 2 * H_kv * d
 pair = CodecPair(L, sd['r'], sd['r_layer'], kv_dim)
 pair.levels = sd.get('levels', 16)
 with torch.no_grad():
     for l in range(L):
-        pair.E[l].copy_(sd['E'][l].to(a.device))
-        pair.D[l].copy_(sd['D'][l].to(a.device))
+        pair.E[l].copy_(sd['E'][l])
+        pair.D[l].copy_(sd['D'][l])
+pair = pair.to(a.device)
 
 slices = band_slices(L, sd['r'], sd['r_layer'], sd['g'], cyclic=sd.get('cyclic', True))
 idxs = band_indices(slices, torch.device(a.device), r=sd['r'])
@@ -51,7 +61,7 @@ model = AutoModelForCausalLM.from_pretrained(
 for p in model.parameters():
     p.requires_grad_(False)
 
-src = [python_tokens(tok), wiki_tokens(tok)]
+src = [wiki_tokens(tok), python_tokens(tok)]
 cl = [int(x) for x in a.codec_layers.split(',')] if a.codec_layers else None
 print(f'evaluating (codec_layers={"subset" if cl else "all"})...', flush=True)
 res = held_out(model, pair, wh, idxs, src, device=a.device, T_eval=a.t_eval,

@@ -1,0 +1,259 @@
+"""muse-glimmer adaptation layer for codec training.
+
+muse differs from qwen3 in every attention detail that matters:
+- sandwich normalization (post-norm inside both residuals, 4 norms/layer)
+- gated attention output: o = o * sigmoid(gate_proj(normed_input))
+- shared scale-free qk RMSNorm pre-rope; q additionally scaled by qk_scale_factor
+- per-layer rope: full-attention layers are NoPE (layer_rope_theta[i] == 0),
+  sliding layers use rope theta 500000. codec targets ONLY the NoPE full layers,
+  so the whitening rope-mean correction vanishes for codec layers.
+- normed embedding; final softcap logits: T * tanh(lm_head(h) * mult / T)
+
+the student pass here replicates the teacher's exact math; the zero-codec
+invariant (loss ~ 0 with codec_layers=[]) is the acceptance test.
+"""
+import torch
+import torch.nn.functional as F
+
+from train_codec import ATTN_BACKENDS, ATTN_DTYPE
+
+
+def muse_lm(model):
+    """text tower of the multimodal wrapper."""
+    return model.model.language_model
+
+
+def muse_text_config(model):
+    return model.config.text_config
+
+
+def layer_uses_rope(model, l):
+    lrt = muse_text_config(model).layer_rope_theta
+    return bool(lrt[l])
+
+
+def attn_sdpa(qh4, kh4, vh4, scale):
+    """platform-probed sdpa, same contract as qwen path."""
+    adt = ATTN_DTYPE
+    if qh4.is_cuda and ATTN_BACKENDS:
+        from torch.nn.attention import sdpa_kernel
+        try:
+            with sdpa_kernel(ATTN_BACKENDS):
+                return F.scaled_dot_product_attention(
+                    qh4.to(adt), kh4.to(adt), vh4.to(adt), is_causal=True, scale=scale)
+        except RuntimeError:
+            pass
+    return F.scaled_dot_product_attention(
+        qh4.to(adt), kh4.to(adt), vh4.to(adt), is_causal=True, scale=scale)
+
+
+def muse_qk_rope(model, l, attn, x, pos):
+    """project q/k/v from input_layernorm-ed x, apply qk_norm/scale/rope exactly
+    as the muse attention module. returns q [T,H_q,d], k,v [T,H_kv,d] post-rope."""
+    lm = muse_lm(model)
+    tc = muse_text_config(model)
+    H_q, H_kv, d = tc.num_attention_heads, tc.num_key_value_heads, attn.head_dim
+    q = attn.q_proj(x).view(-1, H_q, d)
+    k = attn.k_proj(x).view(-1, H_kv, d)
+    v = attn.v_proj(x).view(-1, H_kv, d)
+    # shared scale-free norm over head_dim; q gets the extra scale factor.
+    # model applies these to [B,H,T,d]; norm is over last dim so layout-free.
+    q = attn.qk_norm(q) * attn.qk_scale_factor
+    k = attn.qk_norm(k)
+    if layer_uses_rope(model, l):
+        cos, sin = lm.rotary_emb(x[None].float(), pos[None])
+        cos, sin = cos.to(x.dtype), sin.to(x.dtype)
+        from transformers.models.muse_glimmer.modeling_muse_glimmer import (
+            apply_rotary_pos_emb)
+        qh = q.transpose(0, 1)[None]
+        kh = k.transpose(0, 1)[None]
+        q, k = apply_rotary_pos_emb(qh, kh, cos, sin)
+        q = q[0].transpose(0, 1)
+        k = k[0].transpose(0, 1)
+    return q, k, v
+
+
+def muse_kv_from_hidden(model, l, x, pos):
+    """exact post-rope k/v of layer l from pre-input_layernorm hidden x [T, embd].
+    for NoPE codec layers this is rope-free — whitening needs no rope-mean term."""
+    layer = muse_lm(model).layers[l]
+    xn = layer.input_layernorm(x)
+    _, k, v = muse_qk_rope(model, l, layer.self_attn, xn, pos)
+    return k.detach(), v.detach()
+
+
+def muse_student_attention(model, l, x, pos, k_dec, v_dec, T,
+                           sinks=4, window=128):
+    """one muse layer's attention with coded-region k/v replaced by decoded codes.
+    replicates gated output exactly. exact paths detached; grads flow only
+    through k_dec/v_dec."""
+    layer = muse_lm(model).layers[l]
+    xn = layer.input_layernorm(x)
+    attn = layer.self_attn
+    tc = muse_text_config(model)
+    H_q, H_kv = tc.num_attention_heads, tc.num_key_value_heads
+    q, k_ex, v_ex = muse_qk_rope(model, l, attn, xn, pos)
+    k_ex = k_ex.detach()
+    v_ex = v_ex.detach()
+    lo, hi = sinks, max(sinks, T - window)
+    k_mix = torch.cat([k_ex[:lo], k_dec[lo:hi], k_ex[hi:]], 0)
+    v_mix = torch.cat([v_ex[:lo], v_dec[lo:hi], v_ex[hi:]], 0)
+    qh4 = q.transpose(0, 1)[None]
+    kh4 = k_mix.transpose(0, 1)[None]
+    vh4 = v_mix.transpose(0, 1)[None]
+    rep = H_q // H_kv
+    kh4 = kh4.repeat_interleave(rep, 1)
+    vh4 = vh4.repeat_interleave(rep, 1)
+    o = attn_sdpa(qh4, kh4, vh4, attn.scaling)
+    o = o[0].transpose(0, 1).reshape(T, -1)
+    # gated output — gate input is the SAME normed hidden fed to q/k/v
+    o = o * torch.sigmoid(attn.gate_proj(xn))
+    return attn.o_proj(o.to(attn.o_proj.weight.dtype))
+
+
+def muse_layer_forward(model, l, x, pos, kd, vd, T, sinks=4, window=128):
+    """full muse decoder layer, sandwich-norm structure exactly as the module."""
+    layer = muse_lm(model).layers[l]
+    a = muse_student_attention(model, l, x, pos, kd, vd, T, sinks, window)
+    a = layer.post_attention_layernorm(a)
+    x = x + a
+    xn = layer.pre_feedforward_layernorm(x)
+    m = layer.mlp(xn)
+    m = layer.post_feedforward_layernorm(m)
+    return x + m
+
+
+def _dev_of(module):
+    return next(module.parameters()).device
+
+
+def muse_student_hidden(model, ids, pos, kds, vds, train=True):
+    """full student forward across possibly-sharded layers.
+    x hops devices with the layer that owns it; kds/vds must be moved by caller
+    to the layer's device. returns final normed hidden [T, embd]."""
+    from torch.utils.checkpoint import checkpoint
+    lm = muse_lm(model)
+    x = lm.embed_tokens(ids.to(_dev_of(lm.embed_tokens)))
+    T = ids.shape[0]
+
+    def layer_fn(x, kd, vd, l):
+        return muse_layer_forward(model, l, x, pos, kd, vd, T)
+
+    for l in range(len(lm.layers)):
+        ldev = _dev_of(lm.layers[l].self_attn.q_proj)
+        x = x.to(ldev)
+        kd = kds[l].to(ldev)
+        vd = vds[l].to(ldev)
+        if train:
+            x = checkpoint(layer_fn, x, kd, vd, l, use_reentrant=False)
+        else:
+            x = layer_fn(x, kd, vd, l)
+    x = x.to(_dev_of(lm.norm))
+    return lm.norm(x)
+
+
+def muse_logits(model, h):
+    """softcapped output logits exactly as the wrapper computes them:
+    T * tanh(lm_head(h) * output_multiplier / T)."""
+    tc = muse_text_config(model)
+    z = model.lm_head(h).float()
+    z = z * tc.output_multiplier
+    cap = tc.final_logit_softcapping
+    return cap * torch.tanh(z / cap)
+
+
+def muse_capture_hidden(model, ids, pos):
+    """teacher pass through the multimodal wrapper, text-only.
+    returns per-layer attention-input hidden states + final normed hidden.
+    VERIFY: transformers 5.x hs[-1] already final-normed (same as qwen)."""
+    out = model(ids[None].to(next(model.parameters()).device),
+                position_ids=pos[None].to(next(model.parameters()).device),
+                output_hidden_states=True, use_cache=False)
+    hs = out.hidden_states
+    return [h[0] for h in hs[:-1]], hs[-1][0]
+
+
+def muse_kl_grad(model, ht, hs, window, chunk=256):
+    """KL(teacher||student) past window + grad wrt student hidden, through the
+    softcapped logit path. chunkwise, zero graph retention. same contract as
+    kl_grad but muse_logits instead of raw lm_head."""
+    n = len(hs) - window
+    g = torch.zeros(len(hs) - window, hs.shape[1], device=hs.device, dtype=torch.float32)
+    total = 0.0
+    with torch.no_grad():
+        for i in range(window, len(hs), chunk):
+            zt = muse_logits(model, ht[i:i + chunk])
+            zs = muse_logits(model, hs[i:i + chunk])
+            pt, ps = zt.softmax(-1), zs.softmax(-1)
+            total += float((pt * (zt.log_softmax(-1) - zs.log_softmax(-1))).sum()) / n
+            # d KL/d z_s = p_s - p_t, chained through softcap+lm_head:
+            # logits = cap*tanh(u/cap), u = (h@W^T)*mult -> dz/dh = mult*(1-tanh^2)*W
+            cap = muse_text_config(model).final_logit_softcapping
+            mult = muse_text_config(model).output_multiplier
+            W = model.lm_head.weight.float().to(hs.device)
+            u = (hs[i:i + chunk].float() @ W.T) * mult
+            tanh_u = torch.tanh(u / cap)
+            dp = (ps - pt) / n                                    # [c, vocab]
+            # backprop through cap*tanh(u/cap): dz/du = 1 - tanh^2
+            du = dp * (1.0 - tanh_u ** 2) * mult
+            g[i - window:i - window + len(dp)] = (du @ W).float()
+            del zt, zs, pt, ps, dp, u, tanh_u, du
+    return total, g
+
+
+def muse_train_step(model, pair, wh, idxs, ids, pos, window=128,
+                    codec_layers=None, backward=True, sinks=4, cdev='cuda:0'):
+    """muse mirror of train_step. codec machinery centralized on cdev;
+    layer hiddens hop there for encode and back for the student pass.
+    whitening is rope-free: muse codec layers are NoPE."""
+    T = ids.shape[0]
+    L = len(pair.E)
+    use_codec = [True] * L if codec_layers is None else [l in codec_layers for l in range(L)]
+    xs, ht = muse_capture_hidden(model, ids, pos)
+    exact_kv = []
+    ys = {}
+    for l in range(L):
+        k, v = muse_kv_from_hidden(model, l, xs[l], pos.to(xs[l].device))
+        exact_kv.append((k, v))
+        if use_codec[l]:
+            y = layer_target_gpu(k, v, pos, wh, l)
+            ys[l] = (y - (wh.c[l].to(y.device) if wh.c is not None else 0)).to(cdev)
+    h = muse_encode(pair, ys, idxs, T, cdev)
+    zb = pair.round_ste(h).bfloat16().float()
+    kds, vds = [], []
+    for l in range(L):
+        if use_codec[l]:
+            k, v = muse_whiten_decode(l, zb, pair, idxs, wh, pos)
+        else:
+            k, v = exact_kv[l]
+        kds.append(k)
+        vds.append(v)
+    hs = muse_student_hidden(model, ids, pos, kds, vds)
+    loss_val, g = muse_kl_grad(model, ht.to(hs.device), hs, window)
+    if backward:
+        gfull = torch.cat([torch.zeros(window, g.shape[1], device=g.device), g], 0).to(hs.dtype)
+        hs.backward(gfull)
+    return loss_val
+
+
+def layer_target_gpu(k, v, pos, wh, l):
+    """rope-free layer target (muse codec layers are NoPE)."""
+    from train_codec import layer_target
+    return layer_target(k, v, pos.to(k.device), wh.mu[l].to(k.device),
+                        wh.Lk[l].to(k.device), wh.Lv[l].to(k.device),
+                        wh.wk[l], wh.wv[l], wh.theta, wh.d, use_rope=False)
+
+
+def muse_whiten_decode(l, zb, pair, idxs, wh, pos):
+    """rope-free decode."""
+    from train_codec import whiten_decode
+    return whiten_decode(l, zb, pair, idxs, wh, pos.to(zb.device), use_rope=False)
+
+
+def muse_encode(pair, ys_by_layer, idxs, T, cdev):
+    """shared superposition code from ONLY the codec layers contributions.
+    dead layers never encode — the code capacity belongs to codec layers alone."""
+    h = torch.zeros(T, pair.r, device=cdev, dtype=torch.float32)
+    for l, y in ys_by_layer.items():
+        h.index_add_(1, idxs[l].to(cdev), y @ pair.E[l].to(cdev))
+    return h

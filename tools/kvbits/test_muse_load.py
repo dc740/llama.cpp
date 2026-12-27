@@ -1,6 +1,8 @@
 """muse teacher logistics test: can the 30B multimodal model load sharded
 across multiple P40s in transformers, and can we reach the text tower?
 read-only validation — no training. run inside container with GPUs."""
+import os
+os.environ['USE_HUB_KERNELS'] = 'NO'  # prebuilt hub kernels lack sm_61; use torch fallback
 import sys, time
 sys.path.insert(0, '/work')
 import torch
@@ -10,7 +12,7 @@ t0 = time.time()
 from transformers import MuseGlimmerForConditionalGeneration
 m = MuseGlimmerForConditionalGeneration.from_pretrained(
     'meta-models/Muse-Glimmer-1.5-30B', torch_dtype=torch.bfloat16,
-    device_map='auto')
+    device_map='auto', use_kernels=False)
 print(f'loaded in {time.time()-t0:.0f}s', flush=True)
 
 lm = m.model.language_model
