@@ -501,7 +501,6 @@ def start_band(model, wh: Whitening, ids_chunks: list, pos_chunks: list,
     energy bucket-by-bucket into quantized codes, then exact joint least-squares
     D per layer slice and scaled banded pseudo-inverse E. Returns (E_list, D_list, idxs, rel_err)."""
     L = wh.L
-    D2 = 2 * wh.H * wh.d
     slices = band_slices(L, r, r_layer, g, cyclic=cyclic)
     idxs = band_indices(slices, torch.device(device), r=r)
     # collect centred targets
@@ -515,20 +514,35 @@ def start_band(model, wh: Whitening, ids_chunks: list, pos_chunks: list,
             y = y - wh.c[l][None, :]  # centre by column means
             Y0[l].append(y[sinks:].half())
     Y0 = [torch.cat(ys, 0) for ys in Y0]
+    return start_band_from_targets(Y0, L, wh.H, wh.d, r, r_layer, g, levels,
+                                   cyclic, sinks, device)
+
+
+@torch.no_grad()
+def start_band_from_targets(Y0, L, H, d, r, r_layer, g, levels=16,
+                            cyclic=False, sinks=4, device='cpu', active=None):
+    """the residual-PCA + exact ridge core: factor whitened targets into
+    quantized codes. active: layers participating in the codec (others are
+    skipped in bucket factoring but still get least-squares D/E so the wiring
+    stays uniform)."""
+    D2 = 2 * H * d
+    slices = band_slices(L, r, r_layer, g, cyclic=cyclic)
+    idxs = band_indices(slices, torch.device(device), r=r)
+    act_all = list(range(L)) if active is None else sorted(active)
     Yres = [y.clone() for y in Y0]  # fp16 storage — fp32 only in transients
     N = len(Y0[0])
     Z = torch.zeros(N, r, device=device)
     gen = torch.Generator(device=device).manual_seed(0)
     buckets = []
     if g > 0:
-        buckets.append((0, g, list(range(L))))
+        buckets.append((0, g, act_all))
     step_b = 128 if r_layer < r else 256
     if r_layer >= r:
-        buckets = [(0, r, list(range(L)))]
+        buckets = [(0, r, act_all)]
     else:
         for c0 in range(g, r, step_b):
             k = min(step_b, r - c0)
-            act = [l for l in range(L) if bool((idxs[l] == c0).any())]
+            act = [l for l in act_all if bool((idxs[l] == c0).any())]
             if act:
                 buckets.append((c0, k, act))
     for c0, k, act in buckets:
@@ -556,30 +570,32 @@ def start_band(model, wh: Whitening, ids_chunks: list, pos_chunks: list,
             Dl = solve_spd(Gsub, (zb.T @ Yres[l].float()).double())
             Yres[l] = (Yres[l].float() - zb @ Dl).half()
     # final exact joint least-squares D per layer slice + scaled banded pinv E
-    D_list = []
+    D_list = [None] * L
     G_all = torch.zeros(r, r, dtype=torch.float64, device=device)
-    for l in range(L):
+    for l in act_all:
         Zl = Z[:, idxs[l]]
         Dl = solve_spd((Zl.T @ Zl).double(), (Zl.T @ Y0[l].float()).double())
         D_list.append(Dl)
         G_all[idxs[l][:, None], idxs[l]] += (Dl @ Dl.T).double()
     G_all += 1e-3 * G_all.diagonal().mean() * torch.eye(r, dtype=torch.float64, device=device)
     G_inv = torch.cholesky_inverse(torch.linalg.cholesky(G_all))
-    E_list = [(D_list[l].double().T @ G_inv[idxs[l][:, None], idxs[l]]).float().contiguous()
-              for l in range(L)]
+    E_list = [None] * L
+    for l in act_all:
+        E_list[l] = (D_list[l].double().T @ G_inv[idxs[l][:, None], idxs[l]]).float().contiguous()
     # scale E to use the full int4 range, requantize, refit D on quantized codes
     H_hat = torch.zeros(N, r, device=device)
-    for l in range(L):
+    for l in act_all:
         H_hat.index_add_(1, idxs[l], Y0[l].float() @ E_list[l])
     sign = torch.where((Z * H_hat).sum(0) >= 0, 1.0, -1.0)
     alpha = sign * Z.std(0) / H_hat.std(0).clamp_min(1e-8)
-    for l in range(L):
+    for l in act_all:
         E_list[l].mul_(alpha[idxs[l]][None, :])
     Z_dep = quantize_odd(H_hat * alpha[None, :], levels)
-    D_list = [solve_spd((Z_dep[:, idxs[l]].T @ Z_dep[:, idxs[l]]).double(),
-                        (Z_dep[:, idxs[l]].T @ Y0[l].float()).double()) for l in range(L)]
+    for l in act_all:
+        D_list[l] = solve_spd((Z_dep[:, idxs[l]].T @ Z_dep[:, idxs[l]]).double(),
+                              (Z_dep[:, idxs[l]].T @ Y0[l].float()).double())
     num = den = 0.0
-    for l in range(L):
+    for l in act_all:
         y = Y0[l].float()
         num += float((y - Z_dep[:, idxs[l]] @ D_list[l]).pow(2).sum())
         den += float(y.pow(2).sum())
@@ -749,7 +765,8 @@ def train_loop(model, pair, wh, idxs, src: list, steps: int, lr: float, total: i
                device='cpu', pos_jump: bool = False, rep: int = 0,
                log_fn=print, ckpt_fn=None, T: int = T_SEQ, s_pos: int = S_POS,
                opt_state: dict = None,
-               codec_layers: list = None):
+               codec_layers: list = None,
+               step_fn=None):
     """Adam with per-coordinate relative scaling: each code coordinate learns at
     lr times its own mean scale — uniform relative speed. warmup 20, cosine to 10%."""
     params = list(pair.E) + list(pair.D)
@@ -780,7 +797,7 @@ def train_loop(model, pair, wh, idxs, src: list, steps: int, lr: float, total: i
         ids, pos = sample_seq(src, step, rng, T, jump=pos_jump, device=device, s_pos=s_pos)
         if rep and rep < T // 2:
             ids = repeat_tail(ids, rep, rng2)
-        loss_val = train_step(model, pair, wh, idxs, ids, pos, codec_layers=codec_layers)
+        loss_val = (step_fn or train_step)(model, pair, wh, idxs, ids, pos, codec_layers=codec_layers)
         curve.append(float(loss_val))
         step += 1
         a = lr * min(1.0, step / 20) * (0.1 + 0.45 * (1 + np.cos(np.pi * step / total)))

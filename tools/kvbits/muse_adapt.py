@@ -61,8 +61,9 @@ def muse_qk_rope(model, l, attn, x, pos):
     q = attn.qk_norm(q) * attn.qk_scale_factor
     k = attn.qk_norm(k)
     if layer_uses_rope(model, l):
-        cos, sin = lm.rotary_emb(x[None].float(), pos[None])
-        cos, sin = cos.to(x.dtype), sin.to(x.dtype)
+        cos, sin = lm.rotary_emb(x[None].float(), pos[None].to(x.device))
+        # rotary module may live on a different shard device than the layer
+        cos, sin = cos.to(device=x.device, dtype=x.dtype), sin.to(device=x.device, dtype=x.dtype)
         from transformers.models.muse_glimmer.modeling_muse_glimmer import (
             apply_rotary_pos_emb)
         qh = q.transpose(0, 1)[None]
@@ -173,39 +174,53 @@ def muse_capture_hidden(model, ids, pos):
     return [h[0] for h in hs[:-1]], hs[-1][0]
 
 
-def muse_kl_grad(model, ht, hs, window, chunk=256):
+def muse_kl_grad(model, ht, hs, window, chunk=64):
     """KL(teacher||student) past window + grad wrt student hidden, through the
-    softcapped logit path. chunkwise, zero graph retention. same contract as
-    kl_grad but muse_logits instead of raw lm_head."""
+    softcapped logit path — memory-careful: muse vocab x hidden fp32 is 7GB,
+    so the weight is NEVER copied to fp32; chunk hiddens travel to the weight's
+    device instead. chunkwise, zero graph retention."""
     n = len(hs) - window
     g = torch.zeros(len(hs) - window, hs.shape[1], device=hs.device, dtype=torch.float32)
     total = 0.0
+    tc = muse_text_config(model)
+    cap, mult = tc.final_logit_softcapping, tc.output_multiplier
+    W = model.lm_head.weight          # [vocab, hidden] bf16, stays in place
+    wdev = W.device
     with torch.no_grad():
         for i in range(window, len(hs), chunk):
-            zt = muse_logits(model, ht[i:i + chunk])
-            zs = muse_logits(model, hs[i:i + chunk])
-            pt, ps = zt.softmax(-1), zs.softmax(-1)
-            total += float((pt * (zt.log_softmax(-1) - zs.log_softmax(-1))).sum()) / n
-            # d KL/d z_s = p_s - p_t, chained through softcap+lm_head:
-            # logits = cap*tanh(u/cap), u = (h@W^T)*mult -> dz/dh = mult*(1-tanh^2)*W
-            cap = muse_text_config(model).final_logit_softcapping
-            mult = muse_text_config(model).output_multiplier
-            W = model.lm_head.weight.float().to(hs.device)
-            u = (hs[i:i + chunk].float() @ W.T) * mult
-            tanh_u = torch.tanh(u / cap)
-            dp = (ps - pt) / n                                    # [c, vocab]
-            # backprop through cap*tanh(u/cap): dz/du = 1 - tanh^2
-            du = dp * (1.0 - tanh_u ** 2) * mult
-            g[i - window:i - window + len(dp)] = (du @ W).float()
-            del zt, zs, pt, ps, dp, u, tanh_u, du
+            ht_c = ht[i:i + chunk].to(wdev).to(W.dtype)
+            hs_c = hs[i:i + chunk].to(wdev).to(W.dtype)
+            # matmul in weight dtype (fp32 accumulation internally), upcast output
+            zt = torch.nn.functional.linear(ht_c, W).float() * mult
+            zs = torch.nn.functional.linear(hs_c, W).float() * mult
+            zt = cap * torch.tanh_(zt.div_(cap))
+            zs = cap * torch.tanh_(zs.div_(cap))
+            lt = zt.log_softmax(-1)
+            ls = zs.log_softmax(-1)
+            pt = lt.exp()
+            total += float((pt * (lt - ls)).sum()) / n
+            # d KL/d z_s rows = (p_s - p_t)/n; chain through softcap+scale into du,
+            # then du @ W into hidden space — all without a fp32 weight copy
+            ps = ls.exp()
+            dp = (ps - pt).div_(n)
+            del lt, ls, pt, ps
+            # softcap backprop factor: dz/du = 1 - tanh^2 = 1 - (z/cap)^2
+            tanh_u = zs.div_(cap)     # zs now holds tanh(u/cap); reuse buffer
+            du = dp.mul_(1.0 - tanh_u.pow_(2)).mul_(mult)
+            del tanh_u, zt, zs
+            gchunk = torch.nn.functional.linear(du.to(W.dtype), W.t()).float()                 if False else (du.to(W.dtype) @ W).float()
+            g[i - window:i - window + du.shape[0]] = gchunk.to(g.device)
+            del dp, du, gchunk, ht_c, hs_c
     return total, g
 
 
 def muse_train_step(model, pair, wh, idxs, ids, pos, window=128,
-                    codec_layers=None, backward=True, sinks=4, cdev='cuda:0'):
+                    codec_layers=None, backward=True, sinks=4, cdev=None):
     """muse mirror of train_step. codec machinery centralized on cdev;
     layer hiddens hop there for encode and back for the student pass.
     whitening is rope-free: muse codec layers are NoPE."""
+    if cdev is None:
+        cdev = pair.E[0].device
     T = ids.shape[0]
     L = len(pair.E)
     use_codec = [True] * L if codec_layers is None else [l in codec_layers for l in range(L)]
@@ -257,3 +272,66 @@ def muse_encode(pair, ys_by_layer, idxs, T, cdev):
     for l, y in ys_by_layer.items():
         h.index_add_(1, idxs[l].to(cdev), y @ pair.E[l].to(cdev))
     return h
+
+
+@torch.no_grad()
+def muse_calibrate_whitening(model, wh, ids_list, codec_layers):
+    """mu (per-head mean keys) + c (target column means) over calibration
+    sequences, CODEC LAYERS ONLY — sliding layers never enter the codec.
+    rope-free: muse codec layers are NoPE so mu is the plain mean key."""
+    from train_codec import layer_target
+    use = sorted(codec_layers)
+    ksum = {l: torch.zeros(wh.H, wh.d) for l in use}
+    cnt = 0
+    for ids in ids_list:
+        T = len(ids)
+        pos = torch.arange(T)
+        xs, _ = muse_capture_hidden(model, ids, pos)
+        for l in use:
+            k, v = muse_kv_from_hidden(model, l, xs[l], pos)
+            ksum[l] += k.float().sum(0).cpu()
+        cnt += T
+    for l in use:
+        wh.mu[l] = (ksum[l] / cnt).cuda() if torch.cuda.is_available() else (ksum[l] / cnt)
+    tsum = {l: None for l in use}
+    cnt = 0
+    for ids in ids_list:
+        T = len(ids)
+        pos = torch.arange(T)
+        xs, _ = muse_capture_hidden(model, ids, pos)
+        for l in use:
+            k, v = muse_kv_from_hidden(model, l, xs[l], pos)
+            y = layer_target(k, v, pos.to(k.device), wh.mu[l].to(k.device),
+                             wh.Lk[l].to(k.device), wh.Lv[l].to(k.device),
+                             wh.wk[l], wh.wv[l], wh.theta, wh.d, use_rope=False)
+            tsum[l] = y.sum(0).cpu() if tsum[l] is None else tsum[l] + y.sum(0).cpu()
+        cnt += T
+    if wh.c is None:
+        wh.c = [None] * wh.L
+    for l in use:
+        wh.c[l] = (tsum[l] / cnt).to(wh.mu[l].device)
+    return wh
+
+
+@torch.no_grad()
+def muse_start_band(model, wh, ids_chunks, pos_chunks, codec_layers,
+                    r, r_layer, g, levels=16, sinks=4, device='cpu'):
+    """residual-PCA init for muse: collect rope-free whitened targets over
+    codec layers only, then the shared core. returns (E_list, D_list, idxs, rel_err)."""
+    from train_codec import start_band_from_targets, layer_target
+    L = wh.L
+    Y0 = [[] for _ in range(L)]
+    for ids, pos in zip(ids_chunks, pos_chunks):
+        xs, _ = muse_capture_hidden(model, ids, pos)
+        for l in codec_layers:
+            k, v = muse_kv_from_hidden(model, l, xs[l], pos)
+            y = layer_target(k, v, pos.to(k.device), wh.mu[l].to(k.device),
+                             wh.Lk[l].to(k.device), wh.Lv[l].to(k.device),
+                             wh.wk[l], wh.wv[l], wh.theta, wh.d, use_rope=False)
+            y = y - wh.c[l].to(y.device)[None, :]
+            Y0[l].append(y[sinks:].half().cpu())
+    for l in codec_layers:
+        Y0[l] = torch.cat(Y0[l], 0).to(device)
+    return start_band_from_targets(Y0, L, wh.H, wh.d, r, r_layer, g, levels,
+                                   cyclic=True, sinks=sinks, device=device,
+                                   active=codec_layers)

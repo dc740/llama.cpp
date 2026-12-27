@@ -17,7 +17,7 @@ import torch
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--t', type=int, default=512)
-    ap.add_argument('--model', default='meta-models/Muse-Glimmer-1.5-30B')
+    ap.add_argument('--model', default='/work/muse-hf' if os.path.exists('/work/muse-hf/config.json') else 'meta-models/Muse-Glimmer-1.5-30B')
     a = ap.parse_args()
 
     from transformers import MuseGlimmerForConditionalGeneration, AutoTokenizer

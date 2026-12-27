@@ -11,7 +11,7 @@ print('loading muse sharded (device_map=auto across visible gpus)...', flush=Tru
 t0 = time.time()
 from transformers import MuseGlimmerForConditionalGeneration
 m = MuseGlimmerForConditionalGeneration.from_pretrained(
-    'meta-models/Muse-Glimmer-1.5-30B', torch_dtype=torch.bfloat16,
+    ('/work/muse-hf' if os.path.exists('/work/muse-hf/config.json') else 'meta-models/Muse-Glimmer-1.5-30B'), torch_dtype=torch.bfloat16,
     device_map='auto', use_kernels=False)
 print(f'loaded in {time.time()-t0:.0f}s', flush=True)
 
