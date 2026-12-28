@@ -79,22 +79,32 @@ def main():
     wiki = wiki_tokens(tok)
     py = python_tokens(tok)
 
-    calib_path = a.out + '.calib.pt'
+    calib_path = a.out + '.frame.pt'
     if os.path.exists(calib_path):
-        print('loading cached calibration...', flush=True)
+        print('loading cached frame...', flush=True)
         sd = torch.load(calib_path, map_location='cuda:0', weights_only=False)
         for l in full:
-            wh.mu[l] = sd['mu'][str(l)].to('cuda:0')
-            wh.c[l] = sd['c'][str(l)].to('cuda:0')
+            for key in ('mu', 'Lk', 'Lv', 'Lik', 'Liv', 'c'):
+                getattr(wh, key)[l] = sd[key][str(l)].to('cuda:0')
+            wh.wk[l], wh.wv[l] = sd['wk'][str(l)], sd['wv'][str(l)]
     else:
-        print('calibrating whitening (codec layers only)...', flush=True)
+        print('building whitening frame (codec layers only)...', flush=True)
+        from muse_adapt import muse_build_frame
         chunk = 2048
-        ids_list = [wiki[i * chunk:(i + 1) * chunk] for i in range(4)]
+        offs = [0, 8192, 16384, 24576]
+        ids_chunks = [wiki[off:off + chunk] for off in offs]
+        pos_chunks = []
+        for off in offs:
+            pos = torch.arange(chunk)
+            pos[4:] += off
+            pos_chunks.append(pos)
         t0 = time.time()
-        muse_calibrate_whitening(model, wh, ids_list, full)
-        print(f'calibrated in {time.time()-t0:.0f}s', flush=True)
-        torch.save({'mu': {str(l): wh.mu[l].cpu() for l in full},
-                    'c': {str(l): wh.c[l].cpu() for l in full}}, calib_path)
+        muse_build_frame(model, wh, ids_chunks, pos_chunks, full, device='cuda:0')
+        print(f'frame built in {time.time()-t0:.0f}s', flush=True)
+        torch.save({key: {str(l): getattr(wh, key)[l].cpu() for l in full}
+                    for key in ('mu', 'Lk', 'Lv', 'Lik', 'Liv', 'c')} |
+                   {'wk': {str(l): wh.wk[l] for l in full},
+                    'wv': {str(l): wh.wv[l] for l in full}}, calib_path)
 
     slices = band_slices(L, a.r, a.r_layer, a.g, cyclic=True)
     idxs = band_indices(slices, torch.device('cuda:0'), r=a.r)
@@ -140,6 +150,8 @@ def main():
                 pair.E[l].zero_()
                 pair.D[l].zero_()
 
+    opt_state = None
+    start_step = 0
     if a.resume and os.path.exists(a.resume):
         print(f'resuming from {a.resume}...', flush=True)
         sd = torch.load(a.resume, map_location='cuda:0', weights_only=False)
@@ -147,6 +159,9 @@ def main():
             for l in range(L):
                 pair.E[l].copy_(sd['E'][l])
                 pair.D[l].copy_(sd['D'][l])
+        if 'm' in sd and 's2' in sd:
+            opt_state = {'m': sd['m'], 's2': sd['s2']}
+            print('optimizer state restored', flush=True)
 
     def ckpt_fn(pair, step, opt_state=None):
         sd = {'step': step, 'r': a.r, 'r_layer': a.r_layer, 'g': a.g,
@@ -161,7 +176,8 @@ def main():
     src = [wiki, py]
     curve = train_loop(model, pair, wh, idxs, src, a.steps, a.lr, total,
                        device='cuda:0', rep=a.repeat, ckpt_fn=ckpt_fn,
-                       T=a.seq_len, codec_layers=full, step_fn=muse_train_step)
+                       T=a.seq_len, codec_layers=full, step_fn=muse_train_step,
+                       opt_state=opt_state)
     print('TRAIN-DONE', flush=True)
     ckpt_fn(pair, a.steps)
 

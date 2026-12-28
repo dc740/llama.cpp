@@ -335,3 +335,123 @@ def muse_start_band(model, wh, ids_chunks, pos_chunks, codec_layers,
     return start_band_from_targets(Y0, L, wh.H, wh.d, r, r_layer, g, levels,
                                    cyclic=True, sinks=sinks, device=device,
                                    active=codec_layers)
+
+
+@torch.no_grad()
+def muse_loss_only(model, pair, wh, idxs, ids, pos, window=128, start=0,
+                   codec_layers=None):
+    """muse mirror of loss_only: no-grad student KL + at_limit fraction."""
+    from train_codec import quantize_odd
+    T = ids.shape[0]
+    L = len(pair.E)
+    use_codec = [True] * L if codec_layers is None else [l in codec_layers for l in range(L)]
+    cdev = pair.E[0].device
+    xs, ht = muse_capture_hidden(model, ids, pos)
+    exact_kv = []
+    ys = {}
+    for l in range(L):
+        k, v = muse_kv_from_hidden(model, l, xs[l], pos.to(xs[l].device))
+        exact_kv.append((k, v))
+        if use_codec[l]:
+            y = layer_target_gpu(k, v, pos, wh, l)
+            ys[l] = (y - (wh.c[l].to(y.device) if wh.c is not None else 0)).to(cdev)
+    h = muse_encode(pair, ys, idxs, T, cdev)
+    z = quantize_odd(h, pair.levels)
+    at_limit = float((z.abs() == pair.levels - 1).float().mean())
+    kds, vds = [], []
+    for l in range(L):
+        if use_codec[l]:
+            k, v = muse_whiten_decode(l, z.bfloat16().float(), pair, idxs, wh, pos)
+        else:
+            k, v = exact_kv[l]
+        kds.append(k)
+        vds.append(v)
+    hs = muse_student_hidden(model, ids, pos, kds, vds, train=False)
+    lo = max(window, start)
+    n = len(hs) - lo
+    htd = ht.to(hs.device)
+    tot = 0.0
+    chunk = 64
+    for i in range(lo, len(hs), chunk):
+        zt = muse_logits(model, htd[i:i + chunk])
+        zs = muse_logits(model, hs[i:i + chunk])
+        tot += float((zt.softmax(-1) * (zt.log_softmax(-1) - zs.log_softmax(-1))).sum()) / n
+    return tot, at_limit
+
+
+def muse_value_metric(model, l):
+    """per-kv-head value metric through o_proj geometry — same construction as
+    qwen, muse paths. the input-dependent gate is a scalar per-position effect,
+    absorbed in per-block scales rather than the metric."""
+    attn = muse_lm(model).layers[l].self_attn
+    tc = muse_text_config(model)
+    H_q, H_kv, d = tc.num_attention_heads, tc.num_key_value_heads, attn.head_dim
+    G = H_q // H_kv
+    W = attn.o_proj.weight.float().cpu()
+    blocks = W.view(W.shape[0], H_kv, G, d)
+    A = torch.einsum('ohgd,ohge->hde', blocks, blocks)
+    return A * d / A.diagonal(dim1=-2, dim2=-1).sum(-1)[:, None, None]
+
+
+@torch.no_grad()
+def muse_build_frame(model, wh, ids_chunks, pos_chunks, codec_layers,
+                     sinks=4, device='cpu'):
+    """the full whitening frame for muse, codec layers only, rope-free:
+    query-metric key whitening (E[qq^T] of exact attention queries — post
+    qk_norm/scale, NoPE so no rotation anywhere), o_proj value metric,
+    mean keys, per-block scales, column means. fills wh in place."""
+    from train_codec import sqrt_metric, layer_target
+    lm = muse_lm(model)
+    tc = muse_text_config(model)
+    H, d = wh.H, wh.d
+    g_q = tc.num_attention_heads // H
+    use = sorted(codec_layers)
+    Sq = {l: torch.zeros(H, d, d, dtype=torch.float64) for l in use}
+    K_all = {l: [] for l in use}
+    V_all = {l: [] for l in use}
+    for ids, pos in zip(ids_chunks, pos_chunks):
+        xs, _ = muse_capture_hidden(model, ids, pos)
+        for l in use:
+            layer = lm.layers[l]
+            xn = layer.input_layernorm(xs[l])
+            q, k, v = muse_qk_rope(model, l, layer.self_attn, xn, pos.to(xn.device))
+            T = xn.shape[0]
+            qf = q.view(T, -1, g_q, d)  # [T, H_kv, g, d] — grouped like qwen
+            # NOTE: muse head order is contiguous q heads; group g heads per kv head
+            qf = qf[sinks:].float()
+            Sq[l] += torch.einsum('nhgd,nhge->hde', qf.double().cpu(), qf.double().cpu())
+            K_all[l].append(k[sinks:].float().cpu())
+            V_all[l].append(v[sinks:].float().cpu())
+    n_tot = sum(len(x) for x in K_all[use[0]])
+    wk_list, wv_list = {}, {}
+    c_list = {}
+    for l in use:
+        kl = torch.cat(K_all[l], 0).reshape(-1, H, d)
+        vl = torch.cat(V_all[l], 0).reshape(-1, H, d)
+        # NoPE: plain mean, no de-rotation
+        mu = kl.mean(0)
+        wh.mu[l] = mu.to(device)
+        Ak = (Sq[l] / (n_tot * g_q)).float()
+        Av = muse_value_metric(model, l)
+        Lk = [sqrt_metric(Ak[h]) for h in range(H)]
+        Lv = [sqrt_metric(Av[h]) for h in range(H)]
+        wh.Lk[l] = torch.stack([x[0] for x in Lk]).to(device)
+        wh.Lv[l] = torch.stack([x[0] for x in Lv]).to(device)
+        wh.Lik[l] = torch.stack([x[1] for x in Lk]).to(device)
+        wh.Liv[l] = torch.stack([x[1] for x in Lv]).to(device)
+        kk = kl.permute(1, 0, 2)  # [H, n, d]
+        k0 = kk - mu[:, None, :]
+        yk = torch.einsum('hnd,hde->hne', k0, wh.Lk[l].cpu()).permute(1, 0, 2).reshape(n_tot, -1)
+        vv = vl.permute(1, 0, 2)
+        yv = torch.einsum('hnd,hde->hne', vv, wh.Lv[l].cpu()).permute(1, 0, 2).reshape(n_tot, -1)
+        wk = float(1.0 / (yk - yk.mean(0)).pow(2).sum(1).mean().sqrt())
+        wv = float(1.0 / (yv - yv.mean(0)).pow(2).sum(1).mean().sqrt())
+        wh.wk[l] = wk
+        wh.wv[l] = wv
+        c_list[l] = torch.cat([yk.mean(0) * wk, yv.mean(0) * wv])
+        del kl, vl, kk, k0, yk, vv, yv
+    if wh.c is None or len(wh.c) != wh.L:
+        wh.c = [torch.zeros(2 * H * d, device=device) for _ in range(wh.L)]
+    for l in use:
+        wh.c[l] = c_list[l].to(device)
+    return wh

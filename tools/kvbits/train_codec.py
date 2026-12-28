@@ -738,7 +738,7 @@ def loss_only(model, pair, wh, idxs, ids, pos, window=WINDOW, start: int = 0,
 
 def held_out(model, pair, wh, idxs, src: list, n: int = 12, device='cpu',
              T_eval: int = 0, n_rep: int = 6,
-             codec_layers=None):
+             codec_layers=None, loss_fn=None):
     """fixed validation: mean KL over n held sequences (never-trained tail
     region) + repeats KL on the copy-forced tail of n_rep more + at_limit.
     T_eval caps eval length — full T=8192 costs minutes per sequence on P40."""
@@ -747,13 +747,13 @@ def held_out(model, pair, wh, idxs, src: list, n: int = 12, device='cpu',
     r = []
     for i in range(n):
         ids, pos = sample_seq(src, i, rng, T, held=True, device=device)
-        r.append(loss_only(model, pair, wh, idxs, ids, pos, codec_layers=codec_layers))
+        r.append((loss_fn or loss_only)(model, pair, wh, idxs, ids, pos, codec_layers=codec_layers))
     rng2 = np.random.default_rng(2)
     copy_kl = []
     for i in range(n_rep):
         ids, pos = sample_seq(src, i, rng2, T, held=True, device=device)
         rep = repeat_tail(ids, min(REPEAT, T // 4), rng2)
-        copy_kl.append(loss_only(model, pair, wh, idxs, rep, pos,
+        copy_kl.append((loss_fn or loss_only)(model, pair, wh, idxs, rep, pos,
                                  start=T - min(REPEAT, T // 4), codec_layers=codec_layers)[0])
     return {'kl': round(float(np.mean([x[0] for x in r])), 4),
             'repeats': round(float(np.mean(copy_kl)), 4),
