@@ -26,9 +26,11 @@ def main():
     ap.add_argument('--r-layer', type=int, default=384)
     ap.add_argument('--g', type=int, default=0)
     ap.add_argument('--levels', type=int, default=16)
-    ap.add_argument('--repeat', type=int, default=1024)
+    ap.add_argument('--repeat', type=int, default=512)
     ap.add_argument('--out', required=True)
     ap.add_argument('--resume', default='')
+    ap.add_argument('--pos-jump', action='store_true')
+    ap.add_argument('--s-pos', type=int, default=32768)
     ap.add_argument('--threads', type=int, default=16)
     a = ap.parse_args()
     total = a.total or a.steps
@@ -187,7 +189,8 @@ def main():
     print('training...', flush=True)
     src = [wiki, py]
     curve = train_loop(model, pair, wh, idxs, src, a.steps, a.lr, total,
-                       device='cuda:0', rep=a.repeat, ckpt_fn=ckpt_fn,
+                       device='cuda:0', rep=a.repeat, pos_jump=a.pos_jump,
+                       s_pos=a.s_pos, ckpt_fn=ckpt_fn,
                        T=a.seq_len, codec_layers=full, step_fn=muse_train_step,
                        opt_state=opt_state)
     print('TRAIN-DONE', flush=True)
