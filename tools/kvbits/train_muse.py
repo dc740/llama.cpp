@@ -162,12 +162,24 @@ def main():
         if 'm' in sd and 's2' in sd:
             opt_state = {'m': sd['m'], 's2': sd['s2']}
             print('optimizer state restored', flush=True)
+        if 'wh' in sd:
+            print('whitening embedded in checkpoint — overriding any sidecar', flush=True)
+            for l in full:
+                for key in ('mu', 'Lk', 'Lv', 'Lik', 'Liv', 'c'):
+                    getattr(wh, key)[l] = sd['wh'][key][str(l)].to('cuda:0')
+                wh.wk[l], wh.wv[l] = sd['wh']['wk'][str(l)], sd['wh']['wv'][str(l)]
+
+    def wh_state():
+        return {key: {str(l): getattr(wh, key)[l].cpu() for l in full}
+                for key in ('mu', 'Lk', 'Lv', 'Lik', 'Liv', 'c')} | \
+               {'wk': {str(l): wh.wk[l] for l in full},
+                'wv': {str(l): wh.wv[l] for l in full}}
 
     def ckpt_fn(pair, step, opt_state=None):
         sd = {'step': step, 'r': a.r, 'r_layer': a.r_layer, 'g': a.g,
               'levels': a.levels, 'cyclic': True,
               'E': [e.cpu() for e in pair.E], 'D': [d_.cpu() for d_ in pair.D],
-              'codec_layers': full}
+              'codec_layers': full, 'wh': wh_state()}
         if opt_state:
             sd.update(opt_state)
         torch.save(sd, a.out)
@@ -179,7 +191,6 @@ def main():
                        T=a.seq_len, codec_layers=full, step_fn=muse_train_step,
                        opt_state=opt_state)
     print('TRAIN-DONE', flush=True)
-    ckpt_fn(pair, a.steps)
 
 
 if __name__ == '__main__':
