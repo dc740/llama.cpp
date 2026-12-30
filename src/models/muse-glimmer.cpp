@@ -1,5 +1,38 @@
 #include "models.h"
 
+static bool muse_glimmer_kvbits_tensor_present(const llama_model_loader & ml, const LLM_TN & tn, int n_layer) {
+    if (ml.get_tensor_meta(tn(LLM_TENSOR_KVBITS_E_BIAS).str().c_str()) != nullptr ||
+        ml.get_tensor_meta(tn(LLM_TENSOR_KVBITS_CODEC_LAYERS).str().c_str()) != nullptr) {
+        return true;
+    }
+
+    static const llm_tensor per_layer[] = {
+        LLM_TENSOR_KVBITS_WK,
+        LLM_TENSOR_KVBITS_WK_PEAK,
+        LLM_TENSOR_KVBITS_WV,
+        LLM_TENSOR_KVBITS_WV_PEAK,
+        LLM_TENSOR_KVBITS_CK,
+        LLM_TENSOR_KVBITS_CV,
+        LLM_TENSOR_KVBITS_MU,
+        LLM_TENSOR_KVBITS_EF,
+        LLM_TENSOR_KVBITS_EF_PEAK,
+        LLM_TENSOR_KVBITS_ENC_BIAS,
+        LLM_TENSOR_KVBITS_BYTE_IDX,
+        LLM_TENSOR_KVBITS_VAR_IDX,
+        LLM_TENSOR_KVBITS_S2,
+    };
+
+    for (int il = 0; il < n_layer; ++il) {
+        for (const llm_tensor tensor : per_layer) {
+            if (ml.get_tensor_meta(tn(tensor, il).str().c_str()) != nullptr) {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
 void llama_model_muse_glimmer::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
     ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW,    hparams.n_swa);
@@ -12,6 +45,84 @@ void llama_model_muse_glimmer::load_arch_hparams(llama_model_loader & ml) {
     hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
     load_swa_pattern(ml, 4);
     hparams.rope_pattern = hparams.is_swa_impl;
+
+    const LLM_TN tn(arch);
+    if (muse_glimmer_kvbits_tensor_present(ml, tn, hparams.n_layer())) {
+        auto & kvbits = hparams.kvbits;
+        const LLM_KV kv(arch);
+
+        std::string missing;
+        const auto read_u32 = [&](llm_kv kid, uint32_t & value) {
+            if (!ml.get_key(kid, value, false)) {
+                if (!missing.empty()) {
+                    missing += ", ";
+                }
+                missing += kv(kid);
+            }
+        };
+
+        read_u32(LLM_KV_KVBITS_R,           kvbits.r);
+        read_u32(LLM_KV_KVBITS_R_LAYER,     kvbits.r_layer);
+        read_u32(LLM_KV_KVBITS_G,           kvbits.g);
+        read_u32(LLM_KV_KVBITS_LEVELS,      kvbits.levels);
+        read_u32(LLM_KV_KVBITS_SINKS,       kvbits.sinks);
+        read_u32(LLM_KV_KVBITS_WINDOW,      kvbits.window);
+        read_u32(LLM_KV_KVBITS_FLUSH_BLOCK, kvbits.flush_block);
+        read_u32(LLM_KV_KVBITS_H_KV,        kvbits.h_kv);
+        read_u32(LLM_KV_KVBITS_D,           kvbits.d);
+
+        std::vector<int32_t> codec_layers;
+        if (!ml.get_arr(LLM_KV_KVBITS_CODEC_LAYERS, codec_layers, false)) {
+            if (!missing.empty()) {
+                missing += ", ";
+            }
+            missing += kv(LLM_KV_KVBITS_CODEC_LAYERS);
+        }
+
+        if (!missing.empty()) {
+            throw std::runtime_error(format("kvbits tensors present but metadata missing: %s", missing.c_str()));
+        }
+
+        if (kvbits.r == 0 || kvbits.r_layer == 0 || kvbits.g == 0 || kvbits.levels == 0 ||
+            kvbits.sinks == 0 || kvbits.window == 0 || kvbits.flush_block == 0 ||
+            kvbits.h_kv == 0 || kvbits.d == 0) {
+            throw std::runtime_error("invalid kvbits metadata: dimensions and codec parameters must be non-zero");
+        }
+        if (kvbits.r % 2 != 0 || kvbits.r_layer % 2 != 0) {
+            throw std::runtime_error(format("invalid kvbits metadata: r and r_layer must be even, got %u and %u", kvbits.r, kvbits.r_layer));
+        }
+        if (kvbits.h_kv != hparams.n_head_kv() || kvbits.d != hparams.n_embd_head_k()) {
+            throw std::runtime_error(format("invalid kvbits metadata: expected h_kv=%u and d=%u, got h_kv=%u and d=%u",
+                        hparams.n_head_kv(), hparams.n_embd_head_k(), kvbits.h_kv, kvbits.d));
+        }
+        if (codec_layers.empty()) {
+            throw std::runtime_error("invalid kvbits metadata: codec layer list is empty");
+        }
+
+        for (const int32_t il : codec_layers) {
+            if (il < 0 || il >= (int32_t) hparams.n_layer()) {
+                throw std::runtime_error(format("invalid kvbits codec layer %d for %u layers", il, hparams.n_layer()));
+            }
+            if (kvbits.is_codec[il]) {
+                throw std::runtime_error(format("invalid kvbits metadata: duplicate codec layer %d", il));
+            }
+            if (hparams.is_swa(il)) {
+                throw std::runtime_error(format("invalid kvbits metadata: codec layer %d is a sliding-window layer", il));
+            }
+            kvbits.is_codec[il] = true;
+        }
+
+        for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+            if (!hparams.is_swa(il) && !kvbits.is_codec[il]) {
+                throw std::runtime_error(format("invalid kvbits metadata: full-attention layer %u is not a codec layer", il));
+            }
+        }
+
+        kvbits.n_codec = codec_layers.size();
+
+        LLAMA_LOG_INFO("%s: kvbits: %u codec layers, r=%u, r_layer=%u, h_kv=%u, d=%u\n",
+                __func__, kvbits.n_codec, kvbits.r, kvbits.r_layer, kvbits.h_kv, kvbits.d);
+    }
 
     switch (hparams.n_layer()) {
         case 52: type = LLM_TYPE_30B; break;

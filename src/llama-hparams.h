@@ -57,6 +57,21 @@ struct llama_hparams_convnext {
     uint32_t n_layer;
 };
 
+struct llama_hparams_kvbits {
+    uint32_t r           = 0;
+    uint32_t r_layer     = 0;
+    uint32_t g           = 0;
+    uint32_t levels      = 0;
+    uint32_t sinks       = 0;
+    uint32_t window      = 0;
+    uint32_t flush_block = 0;
+    uint32_t h_kv        = 0;
+    uint32_t d           = 0;
+    uint32_t n_codec     = 0;
+
+    std::bitset<LLAMA_MAX_LAYERS> is_codec;
+};
+
 struct llama_hparams {
     // note: use the `_impl` suffix to avoid name conflict between members and getters
     //       for example: n_embd_out() vs n_embd_out_impl
@@ -105,6 +120,9 @@ struct llama_hparams {
     // for WavTokenizer
     struct llama_hparams_posnet   posnet;
     struct llama_hparams_convnext convnext;
+
+    // compressed KV codec tensors from an optional KVBits shard
+    struct llama_hparams_kvbits kvbits;
 
     uint32_t n_shortconv_l_cache  = 0;
     uint32_t n_sconv_channels     = 0;

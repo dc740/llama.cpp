@@ -280,7 +280,8 @@ namespace GGUFMeta {
     template<typename T>
     typename std::enable_if<std::is_integral<T>::value, bool>::type
     llama_model_loader::get_arr_n(const std::string & key, T & result, bool required) {
-        const int kid = gguf_find_key(metadata, key.c_str());
+        const gguf_context * ctx = find_metadata(key.c_str());
+        const int kid = gguf_find_key(ctx, key.c_str());
 
         if (kid < 0) {
             if (required) {
@@ -290,7 +291,7 @@ namespace GGUFMeta {
         }
 
         struct GGUFMeta::ArrayInfo arr_info =
-            GGUFMeta::GKV<GGUFMeta::ArrayInfo>::get_kv(metadata, kid);
+            GGUFMeta::GKV<GGUFMeta::ArrayInfo>::get_kv(ctx, kid);
 
 
         result = arr_info.length;
@@ -309,7 +310,7 @@ namespace GGUFMeta {
 
     template<typename T>
     bool llama_model_loader::get_arr(const std::string & key, std::vector<T> & result, bool required) {
-        const gguf_context * ctx = metadata;
+        const gguf_context * ctx = find_metadata(key.c_str());
         const int kid = gguf_find_key(ctx, key.c_str());
 
         if (kid < 0 || gguf_get_kv_type(ctx, kid) != GGUF_TYPE_ARRAY) {
@@ -355,7 +356,7 @@ namespace GGUFMeta {
 
     template<typename T, size_t N_MAX>
     bool llama_model_loader::get_arr(const std::string & key, std::array<T, N_MAX> & result, bool required) {
-        const gguf_context * ctx = metadata;
+        const gguf_context * ctx = find_metadata(key.c_str());
         const int kid = gguf_find_key(ctx, key.c_str());
 
         if (kid < 0 || gguf_get_kv_type(ctx, kid) != GGUF_TYPE_ARRAY) {
@@ -433,7 +434,7 @@ namespace GGUFMeta {
         const struct llama_model_kv_override * override =
             it != kv_overrides.end() ? &it->second : nullptr;
 
-        const bool found = GGUFMeta::GKV<T>::set(metadata, key, result, override);
+        const bool found = GGUFMeta::GKV<T>::set(find_metadata(key.c_str()), key, result, override);
 
         if (required && !found) {
             throw std::runtime_error(format("key not found in model: %s", key.c_str()));
@@ -471,7 +472,8 @@ namespace GGUFMeta {
     // get array of n <= N_MAX elements, or a single element repeated n times
     template<typename T, size_t N_MAX>
     bool llama_model_loader::get_key_or_arr(const std::string & key, std::array<T, N_MAX> & result, uint32_t n, bool required) {
-        const int kid = gguf_find_key(metadata, key.c_str());
+        const gguf_context * ctx = find_metadata(key.c_str());
+        const int kid = gguf_find_key(ctx, key.c_str());
 
         if (kid < 0) {
             if (required) {
@@ -484,9 +486,9 @@ namespace GGUFMeta {
             throw std::runtime_error(format("n > N_MAX: %u > %u for key %s", n, (uint32_t) N_MAX, key.c_str()));
         }
 
-        if (gguf_get_kv_type(metadata, kid) == GGUF_TYPE_ARRAY) {
+        if (gguf_get_kv_type(ctx, kid) == GGUF_TYPE_ARRAY) {
             struct GGUFMeta::ArrayInfo arr_info =
-                GGUFMeta::GKV<GGUFMeta::ArrayInfo>::get_kv(metadata, kid);
+                GGUFMeta::GKV<GGUFMeta::ArrayInfo>::get_kv(ctx, kid);
 
             if (n != arr_info.length) {
                 throw std::runtime_error(format("key %s has wrong array length; expected %u, got %u", key.c_str(), n, (uint32_t) arr_info.length));
@@ -517,7 +519,8 @@ namespace GGUFMeta {
     bool llama_model_loader::get_key_or_arr(enum llm_kv kid, uint32_t & result, bool required) {
         const std::string key = llm_kv(kid);
 
-        const int id = gguf_find_key(metadata, key.c_str());
+        const gguf_context * ctx = find_metadata(key.c_str());
+        const int id = gguf_find_key(ctx, key.c_str());
 
         if (id < 0) {
             if (required) {
@@ -527,7 +530,7 @@ namespace GGUFMeta {
         }
 
         // throw and error if type is an array
-        if (gguf_get_kv_type(metadata, id) == GGUF_TYPE_ARRAY) {
+        if (gguf_get_kv_type(ctx, id) == GGUF_TYPE_ARRAY) {
             if (required) {
                 throw std::runtime_error(format("expected scalar, found array for key: %s", key.c_str()));
             }
@@ -746,6 +749,10 @@ llama_model_loader::llama_model_loader(
                 n_bytes    += ggml_nbytes(cur);
                 weights_map.emplace(tensor_name, llama_tensor_weight(files.back().get(), file_idx, ctx_gguf.get(), cur));
             }
+
+            if (idx >= n_backbone) {
+                metadata_extra.emplace_back(std::move(ctx_gguf));
+            }
         }
 
         if (n_skipped > 0) {
@@ -946,6 +953,20 @@ std::string llama_model_loader::get_arch_name() const {
 
 enum llm_arch llama_model_loader::get_arch() const {
     return llm_kv.arch;
+}
+
+const gguf_context * llama_model_loader::find_metadata(const char * key) const {
+    if (gguf_find_key(metadata, key) >= 0) {
+        return metadata;
+    }
+
+    for (const auto & extra : metadata_extra) {
+        if (gguf_find_key(extra.get(), key) >= 0) {
+            return extra.get();
+        }
+    }
+
+    return metadata;
 }
 
 const llama_model_loader::llama_tensor_weight * llama_model_loader::get_weight(const char * name) const {

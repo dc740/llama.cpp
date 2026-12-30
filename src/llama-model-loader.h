@@ -137,6 +137,7 @@ struct llama_model_loader {
     const llama_model_tensor_buft_override * tensor_buft_overrides;
 
     gguf_context_ptr metadata_ptr;
+    std::vector<gguf_context_ptr> metadata_extra;
     struct gguf_context * metadata; // either metadata_ptr.get() or externally set
     llama_model_set_tensor_data_t set_tensor_data;
     void * set_tensor_data_ud;
@@ -231,6 +232,8 @@ struct llama_model_loader {
     std::string get_arch_name() const;
 
     enum llm_arch get_arch() const;
+
+    const gguf_context * find_metadata(const char * key) const;
 
     const llama_tensor_weight * get_weight(const char * name) const;
 
