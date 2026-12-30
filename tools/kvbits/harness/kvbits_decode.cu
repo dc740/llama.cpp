@@ -1,4 +1,4 @@
-// kvbits_decode.cu — Pascal (sm_61) two-pass coded-attention decode kernels.
+// kvbits_decode.cu - Pascal (sm_61) two-pass coded-attention decode kernels.
 //
 // Implements the DECODE-SPEC.md two-pass decode (tools/kvbits/DECODE-SPEC.md):
 //   pass 1: fold q through W_K, score it against the int4 codes (plus the
@@ -44,262 +44,540 @@
 #define NT       256    // threads per block
 
 // ===================================================================
-// pass 1 — per-head block. Fold qh, exact scores, coded scores in
-// 32-token tiles (warp per token), online max/sum in exp2 space.
+// grouped-query implementation. One block owns one KV head (plus a token
+// split), so the packed byte stream is read once per group instead of once
+// per query head. The code dot products use the exact algebraic form
+//   qe*(2*x-15) + qo*(2*y-15)
+//     = (2*qe)*x + (2*qo)*y - 15*(qe+qo)
+// so the inner loops need one fp32 FMA per nibble; the constant term is
+// folded into the per-query bias (scores) or reconstructed with the coded
+// mass (values).
 // ===================================================================
-__global__ void kvbits_pass1(
-        const float* __restrict__ q,        // [H_q, d]
-        const uint8_t* __restrict__ zp,     // [n, stride] packed codes
-        const float* __restrict__ kx,       // [H_kv, n_e, d] exact keys
-        const float* __restrict__ rope_m,   // [n, H_kv, d] or null (NoPE)
-        const float* __restrict__ WK,       // [H_kv, d, r_layer] even|odd order
-        const float* __restrict__ sK,       // [H_kv]
-        const float* __restrict__ cK_f,     // [H_kv, d]
-        const float* __restrict__ mu,       // [H_kv, d]
-        float* __restrict__ s_all,          // [H_q, n + n_e] scores (log2)
-        float* __restrict__ m_out,          // [H_q] log2 max
-        float* __restrict__ sum_out,        // [H_q] sum 2^(s - m)
+#define MAXG 16
+
+
+// Per query head: fold q through WK into byte-pair order, build the constant
+// score bias, and write the exact sink/window scores. qhp is a float2 array
+// [H_q, half] with (.x,.y) = 2*qh[even], 2*qh[odd].
+__global__ void kvbits_fold(
+        const float* __restrict__ q,
+        const float* __restrict__ kx,
+        const float* __restrict__ WK,
+        const float* __restrict__ sK,
+        const float* __restrict__ cK_f,
+        const float* __restrict__ mu,
+        float* __restrict__ qhp,
+        float* __restrict__ bias,
+        float* __restrict__ s_all,
         int d, int r_layer, int half, int g,
-        int n, int n_e, int stride, int g2, int s2, float scale)
+        int n, int n_e, int has_rope, float scale)
 {
     const int h = blockIdx.x, kvh = h / g;
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int tid = threadIdx.x;
     __shared__ float qs[MAX_D];
-    __shared__ float qh[MAX_R];
-    __shared__ unsigned short idxs[MAX_HALF];
     __shared__ float red[NT];
-    __shared__ float ckrm;
+    __shared__ float qsum_s;
 
-    // layer byte-slice index table: b in [0,half) -> row byte offset,
-    // global [0:g2) + band [s2:s2+..) with branchless ring wrap
-    for (int b = tid; b < half; b += NT) {
-        int raw = s2 + (b - g2);
-        int wrap = (raw >= stride) ? (stride - g2) : 0;
-        idxs[b] = (unsigned short)((b < g2) ? b : raw - wrap);
-    }
     for (int i = tid; i < d; i += NT) qs[i] = q[(size_t)h * d + i];
     __syncthreads();
 
-    // fold: qh[h,r] = sum_i q[h,i] * sK * WK[kvh,i,r]
-    {
-        const float sk = sK[kvh];
-        const float* wk = WK + (size_t)kvh * d * r_layer;
-        for (int r = tid; r < r_layer; r += NT) {
-            float acc = 0.f;
-            for (int i = 0; i < d; i++) acc += qs[i] * sk * wk[(size_t)i * r_layer + r];
-            qh[r] = acc;
+    const float sk = sK[kvh];
+    const float* wk = WK + (size_t)kvh * d * r_layer;
+    float qspart = 0.f;
+    for (int bidx = tid; bidx < half; bidx += NT) {
+        float ae = 0.f, ao = 0.f;
+        for (int i = 0; i < d; i++) {
+            const float qq = qs[i] * sk;
+            const float* wr = wk + (size_t)i * r_layer;
+            ae += qq * wr[bidx];
+            ao += qq * wr[half + bidx];
         }
-    }
-    // key-offset fold + NoPE constant RoPE term (rope_m == null -> R_p mu == mu)
-    {
-        const float* ckf = cK_f + (size_t)kvh * d;
-        const float* mup = mu + (size_t)kvh * d;
-        float ckpart = 0.f;
-        for (int i = tid; i < d; i += NT)
-            ckpart += qs[i] * (ckf[i] + (rope_m ? 0.f : scale * mup[i]));
-        red[tid] = ckpart;
-        __syncthreads();
-        for (int off = NT / 2; off > 0; off >>= 1) {
-            if (tid < off) red[tid] += red[tid + off];
-            __syncthreads();
-        }
-        if (tid == 0) ckrm = red[0];
-        __syncthreads();
+        ((float2*)qhp)[(size_t)h * half + bidx] = make_float2(2.f * ae, 2.f * ao);
+        qspart += ae + ao;
     }
 
-    // online max/sum seeded with the exact stream, then coded tiles
-    float m_thr = -INFINITY, sum_thr = 0.f;
-    for (int te = tid; te < n_e; te += NT) {
-        const float* kr = kx + ((size_t)kvh * n_e + te) * d;
-        float acc = 0.f;
-        for (int i = 0; i < d; i++) acc += qs[i] * scale * kr[i];
-        s_all[(size_t)h * (n + n_e) + n + te] = acc;
-        if (acc > m_thr) { sum_thr = sum_thr * exp2f(m_thr - acc) + 1.f; m_thr = acc; }
-        else sum_thr += exp2f(acc - m_thr);
-    }
-    __syncthreads();
+    float ckpart = 0.f;
+    const float* ckf = cK_f + (size_t)kvh * d;
+    const float* mup = mu + (size_t)kvh * d;
+    for (int i = tid; i < d; i += NT)
+        ckpart += qs[i] * (ckf[i] + (has_rope ? 0.f : scale * mup[i]));
 
-    const int nchunk = half / 32;
-    const int H_kv = gridDim.x / g;
-    for (int t0 = 0; t0 < n; t0 += 32) {
-        // 8 warps x 4 tokens per tile: t = t0 + warp + 8*j
-        float sacc[4];
-        #pragma unroll
-        for (int j = 0; j < 4; j++) sacc[j] = 0.f;
-        #pragma unroll 8
-        for (int c = 0; c < nchunk; c++) {
-            const int b = c * 32 + lane;
-            const int bi = idxs[b];
-            #pragma unroll
-            for (int j = 0; j < 4; j++) {
-                const int t = t0 + warp + 8 * j;
-                const uint8_t byte = (t < n) ? zp[(size_t)t * stride + bi] : 0;
-                sacc[j] += qh[b] * ((float)(byte & 15) * 2.f - 15.f)        // evens
-                         + qh[half + b] * ((float)(byte >> 4) * 2.f - 15.f); // odds
-            }
-        }
-        #pragma unroll
-        for (int j = 0; j < 4; j++) {
-            const int t = t0 + warp + 8 * j;
-            float s = sacc[j];
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1)
-                s += __shfl_xor_sync(0xffffffffu, s, off);
-            if (lane == 0 && t < n) {
-                if (rope_m) {
-                    const float* rp = rope_m + ((size_t)t * H_kv + kvh) * d;
-                    float rm = 0.f;
-                    for (int i = 0; i < d; i++) rm += qs[i] * scale * rp[i];
-                    s += rm;
-                }
-                s += ckrm;
-                s_all[(size_t)h * (n + n_e) + t] = s;
-                if (s > m_thr) { sum_thr = sum_thr * exp2f(m_thr - s) + 1.f; m_thr = s; }
-                else sum_thr += exp2f(s - m_thr);
-            }
-        }
-    }
-
-    // block reduce -> final log2 max and denominator
-    red[tid] = m_thr;
-    __syncthreads();
-    for (int off = NT / 2; off > 0; off >>= 1) {
-        if (tid < off) red[tid] = fmaxf(red[tid], red[tid + off]);
-        __syncthreads();
-    }
-    const float mf = red[0];
-    red[tid] = sum_thr * exp2f(m_thr - mf);
+    red[tid] = qspart;
     __syncthreads();
     for (int off = NT / 2; off > 0; off >>= 1) {
         if (tid < off) red[tid] += red[tid + off];
         __syncthreads();
     }
-    if (tid == 0) { m_out[h] = mf; sum_out[h] = red[0]; }
+    if (tid == 0) qsum_s = red[0];
+    __syncthreads();
+    red[tid] = ckpart;
+    __syncthreads();
+    for (int off = NT / 2; off > 0; off >>= 1) {
+        if (tid < off) red[tid] += red[tid + off];
+        __syncthreads();
+    }
+    if (tid == 0) bias[h] = red[0] - 15.f * qsum_s;
+
+    for (int te = tid; te < n_e; te += NT) {
+        const float* kr = kx + ((size_t)kvh * n_e + te) * d;
+        float acc = 0.f;
+        for (int i = 0; i < d; i++) acc += qs[i] * scale * kr[i];
+        s_all[(size_t)h * (n + n_e) + n + te] = acc;
+    }
 }
 
-// ===================================================================
-// pass 2 — per-head block. u[r] = sum_t p_c(t) z_ord[t,r] under the
-// softmax weights (codes re-read once), folded through W_V, plus the
-// value-offset fold and the exact sink+window part.
-// ===================================================================
-__global__ void kvbits_pass2(
-        const uint8_t* __restrict__ zp,     // [n, stride]
-        const float* __restrict__ s_all,    // [H_q, n + n_e]
-        const float* __restrict__ m_out,    // [H_q]
-        const float* __restrict__ sum_out,  // [H_q]
-        const float* __restrict__ vx,       // [H_kv, n_e, d]
-        const float* __restrict__ WV,       // [H_kv, r_layer, d] even|odd order
-        const float* __restrict__ sV,       // [H_kv]
-        const float* __restrict__ cV_f,     // [H_kv, d]
-        float* __restrict__ out,            // [H_q, d]
-        int d, int r_layer, int half, int g,
-        int n, int n_e, int stride, int g2, int s2)
+// Coded scores for all G query heads of one KV head. Each warp owns pairs of
+// tokens; lanes split the byte dimension. The byte is loaded once and reused
+// for every query head in the GQA group. VECSLICE selects the contiguous-slice
+// fast path (logical byte index == physical byte index).
+template<int G, bool VECSLICE>
+__global__ void kvbits_score_coded(
+        const float* __restrict__ q,
+        const uint8_t* __restrict__ zp,
+        const float* __restrict__ rope_m,
+        const float* __restrict__ qhp,
+        const float* __restrict__ bias,
+        float* __restrict__ s_all,
+        int d, int half, int g,
+        int n, int n_e, int stride, int g2, int s2,
+        int nsplit, float scale)
 {
-    const int h = blockIdx.x, kvh = h / g;
+    const int kvh = blockIdx.x, split = blockIdx.y;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    __shared__ unsigned short idxs[MAX_HALF];
-    __shared__ float pex[MAX_NE];
-    __shared__ float red[NT];
-    __shared__ float cmass_s;
+    extern __shared__ float smem[];
+    float2* qps = (float2*)smem;              // [g, half]
+    float* qsc = smem + (size_t)g * half * 2; // [g, d], scaled
 
-    for (int b = tid; b < half; b += NT) {
-        int raw = s2 + (b - g2);
-        int wrap = (raw >= stride) ? (stride - g2) : 0;
-        idxs[b] = (unsigned short)((b < g2) ? b : raw - wrap);
+    const float2* qsrc = ((const float2*)qhp) + (size_t)kvh * g * half;
+    if (VECSLICE) {
+        // Vector-lane order inside each 128-byte chunk: byte lane*4+jj is
+        // stored at jj*32+lane, making the compute-side float2 shared loads
+        // conflict-free across lanes. Tail bytes keep their scalar order.
+        const int nvcopy = half / 128 * 128;
+        for (int i = tid; i < g * half; i += NT) {
+            const int hh = i / half, b = i - hh * half;
+            int bo = b;
+            if (b < nvcopy) {
+                const int cv = b >> 7, rb = b & 127;
+                bo = (cv << 7) + (rb & 3) * 32 + (rb >> 2);
+            }
+            qps[hh * half + bo] = qsrc[i];
+        }
+    } else {
+        for (int i = tid; i < g * half; i += NT) qps[i] = qsrc[i];
     }
-    const float m = m_out[h];
-    const float inv = 1.f / sum_out[h];
-    for (int te = tid; te < n_e; te += NT)
-        pex[te] = exp2f(s_all[(size_t)h * (n + n_e) + n + te] - m) * inv;
+    if (rope_m) {
+        for (int i = tid; i < g * d; i += NT) {
+            const int hh = i / d;
+            qsc[i] = q[((size_t)kvh * g + hh) * d + (i - hh * d)] * scale;
+        }
+    }
     __syncthreads();
 
-    // warp w owns tokens t = w + 8*j, w+32, ... ; thread accumulates u for
-    // r = c*32 + lane (evens) and half + c*32 + lane (odds)
+    const int chunk = (n + nsplit - 1) / nsplit;
+    const int tstart = split * chunk;
+    const int tend = min(n, tstart + chunk);
     const int nchunk = half / 32;
-    float ue[MAX_HALF / 32], uo[MAX_HALF / 32];
-    #pragma unroll
-    for (int c = 0; c < MAX_HALF / 32; c++) { ue[c] = 0.f; uo[c] = 0.f; }
-    float cm = 0.f;
-    for (int t0 = 0; t0 < n; t0 += 32) {
-        // 8 warps x 4 tokens per tile: t = t0 + warp + 8*j. t is warp-uniform,
-        // so v is already identical on every lane - no broadcast needed.
-        float p[4];
+    const int H_kv = gridDim.x;
+    const int rown = n + n_e;
+
+    constexpr int NV = 2;
+    constexpr int TSTEP = 8 * NV;
+    for (int t = tstart + warp; t < tend; t += TSTEP) {
+        float acc[NV][G], ro[NV][G];
         #pragma unroll
-        for (int j = 0; j < 4; j++) {
-            const int t = t0 + warp + 8 * j;
-            float v = 0.f;
-            if (t < n) {
-                const float s = s_all[(size_t)h * (n + n_e) + t];
-                v = exp2f(s - m) * inv;
-            }
-            p[j] = v;
-            if (lane == 0) cm += v;
-        }
-        #pragma unroll
-        for (int c = 0; c < MAX_HALF / 32; c++) {
-            if (c >= nchunk) break;
-            const int b = c * 32 + lane;
-            const int bi = idxs[b];
+        for (int tv = 0; tv < NV; tv++)
             #pragma unroll
-            for (int j = 0; j < 4; j++) {
-                const int t = t0 + warp + 8 * j;
-                const uint8_t byte = (t < n) ? zp[(size_t)t * stride + bi] : 0;
-                ue[c] += p[j] * ((float)(byte & 15) * 2.f - 15.f);
-                uo[c] += p[j] * ((float)(byte >> 4) * 2.f - 15.f);
+            for (int hh = 0; hh < G; hh++) { acc[tv][hh] = 0.f; ro[tv][hh] = 0.f; }
+
+        if (VECSLICE) {
+            // Several tokens share one loaded q operand in the inner loop,
+            // reducing shared-memory pressure per token.
+            const int nvec = half / 128;
+            for (int cv = 0; cv < nvec; cv++) {
+                const int b0 = cv * 128 + lane * 4;
+                uint32_t pack[NV];
+                #pragma unroll
+                for (int tv = 0; tv < NV; tv++) {
+                    const int tt = t + 8 * tv;
+                    pack[tv] = (tt < tend) ?
+                        __ldg((const uint32_t*)(zp + (size_t)tt * stride + b0)) : 0u;
+                }
+                #pragma unroll
+                for (int jj = 0; jj < 4; jj++) {
+                    float lo[NV], hi[NV];
+                    #pragma unroll
+                    for (int tv = 0; tv < NV; tv++) {
+                        const uint32_t byte = (pack[tv] >> (8 * jj)) & 255u;
+                        lo[tv] = (float)(byte & 15u);
+                        hi[tv] = (float)(byte >> 4);
+                    }
+                    #pragma unroll
+                    for (int hh = 0; hh < G; hh++) {
+                        const float2 qv = qps[hh * half + cv * 128 + jj * 32 + lane];
+                        #pragma unroll
+                        for (int tv = 0; tv < NV; tv++) {
+                            acc[tv][hh] = fmaf(qv.x, lo[tv], acc[tv][hh]);
+                            acc[tv][hh] = fmaf(qv.y, hi[tv], acc[tv][hh]);
+                        }
+                    }
+                }
+            }
+            for (int b = nvec * 128 + lane; b < half; b += 32) {
+                uint8_t byte[NV];
+                #pragma unroll
+                for (int tv = 0; tv < NV; tv++) {
+                    const int tt = t + 8 * tv;
+                    byte[tv] = (tt < tend) ? __ldg(zp + (size_t)tt * stride + b) : 0;
+                }
+                float lo[NV], hi[NV];
+                #pragma unroll
+                for (int tv = 0; tv < NV; tv++) {
+                    lo[tv] = (float)(byte[tv] & 15);
+                    hi[tv] = (float)(byte[tv] >> 4);
+                }
+                #pragma unroll
+                for (int hh = 0; hh < G; hh++) {
+                    const float2 qv = qps[hh * half + b];
+                    #pragma unroll
+                    for (int tv = 0; tv < NV; tv++) {
+                        acc[tv][hh] = fmaf(qv.x, lo[tv], acc[tv][hh]);
+                        acc[tv][hh] = fmaf(qv.y, hi[tv], acc[tv][hh]);
+                    }
+                }
+            }
+        } else {
+            #pragma unroll 4
+            for (int c = 0; c < nchunk; c++) {
+                const int b = c * 32 + lane;
+                const int raw = s2 + (b - g2);
+                const int wrap = (raw >= stride) ? (stride - g2) : 0;
+                const int bi = (b < g2) ? b : raw - wrap;
+                uint8_t byte[NV];
+                float lo[NV], hi[NV];
+                #pragma unroll
+                for (int tv = 0; tv < NV; tv++) {
+                    const int tt = t + 8 * tv;
+                    byte[tv] = (tt < tend) ? __ldg(zp + (size_t)tt * stride + bi) : 0;
+                    lo[tv] = (float)(byte[tv] & 15);
+                    hi[tv] = (float)(byte[tv] >> 4);
+                }
+                #pragma unroll
+                for (int hh = 0; hh < G; hh++) {
+                    const float2 qv = qps[hh * half + b];
+                    #pragma unroll
+                    for (int tv = 0; tv < NV; tv++) {
+                        acc[tv][hh] = fmaf(qv.x, lo[tv], acc[tv][hh]);
+                        acc[tv][hh] = fmaf(qv.y, hi[tv], acc[tv][hh]);
+                    }
+                }
+            }
+        }
+
+        if (rope_m) {
+            #pragma unroll
+            for (int tv = 0; tv < NV; tv++) {
+                const int tt = min(t + 8 * tv, tend - 1);
+                const float* rp = rope_m + ((size_t)tt * H_kv + kvh) * d;
+                for (int i = lane; i < d; i += 32) {
+                    const float rv = rp[i];
+                    #pragma unroll
+                    for (int hh = 0; hh < G; hh++)
+                        ro[tv][hh] = fmaf(qsc[hh * d + i], rv, ro[tv][hh]);
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int tv = 0; tv < NV; tv++) {
+            const int tt = t + 8 * tv;
+            #pragma unroll
+            for (int hh = 0; hh < G; hh++) {
+                float sc = acc[tv][hh] + ro[tv][hh];
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1)
+                    sc += __shfl_xor_sync(0xffffffffu, sc, off);
+                if (lane == 0 && tt < tend) {
+                    const int h = kvh * g + hh;
+                    s_all[(size_t)h * rown + tt] = sc + bias[h];
+                }
             }
         }
     }
+}
 
-    // coded mass
+// Normalize the concatenated score rows in-place to probabilities and record
+// the coded mass (sum of the first n entries) for the value algebra.
+__global__ void kvbits_softmax_norm(
+        float* __restrict__ s_all,
+        float* __restrict__ m_out,
+        float* __restrict__ sum_out,
+        float* __restrict__ cmass,
+        int n, int n_e)
+{
+    const int tid = threadIdx.x;
+    const int len = n + n_e;
+    float* row = s_all + (size_t)blockIdx.x * len;
+    __shared__ float red[NT];
+    __shared__ float mx, invsum;
+
+    // Online per-thread max/sum, then one cross-thread rescale. This avoids
+    // the unnormalized-probability write and re-read of the simpler three-pass
+    // softmax; the row is written only once, in normalized form.
+    float m = -INFINITY, sm = 0.f;
+    for (int i = tid; i < len; i += NT) {
+        const float x = row[i];
+        if (x > m) {
+            sm = sm * exp2f(m - x) + 1.f;
+            m = x;
+        } else {
+            sm += exp2f(x - m);
+        }
+    }
+    red[tid] = m;
+    __syncthreads();
+    for (int off = NT / 2; off > 0; off >>= 1) {
+        if (tid < off) red[tid] = fmaxf(red[tid], red[tid + off]);
+        __syncthreads();
+    }
+    if (tid == 0) mx = red[0];
+    __syncthreads();
+    const float mf = mx;
+
+    red[tid] = sm * exp2f(m - mf);
+    __syncthreads();
+    for (int off = NT / 2; off > 0; off >>= 1) {
+        if (tid < off) red[tid] += red[tid + off];
+        __syncthreads();
+    }
+    if (tid == 0) {
+        sum_out[blockIdx.x] = red[0];
+        m_out[blockIdx.x] = mf;
+        invsum = 1.f / red[0];
+    }
+    __syncthreads();
+    const float inv = invsum;
+
+    float cm = 0.f;
+    for (int i = tid; i < len; i += NT) {
+        const float pv = exp2f(row[i] - mf) * inv;
+        row[i] = pv;
+        if (i < n) cm += pv;
+    }
     red[tid] = cm;
     __syncthreads();
     for (int off = NT / 2; off > 0; off >>= 1) {
         if (tid < off) red[tid] += red[tid + off];
         __syncthreads();
     }
-    if (tid == 0) cmass_s = red[0];
-    __syncthreads();
+    if (tid == 0) cmass[blockIdx.x] = red[0];
+}
 
-    // ---- reduce the u partials across the 8 warps (warp w owns t = w mod 8).
-    // Every warp covers the full r range, so the reduce is serialized against
-    // warp 0's accumulator via the shared buffer. c-loops stay fully unrolled
-    // so ue/uo stay in registers (dynamic c would spill them to local memory).
-    __shared__ float usbuf[MAX_R];
-    __shared__ float us[MAX_R];
-    for (int w = 1; w < 8; w++) {
-        if (warp == w) {
-            #pragma unroll
-            for (int c = 0; c < MAX_HALF / 32; c++) {
-                if (c < nchunk) {
-                    usbuf[c * 32 + lane] = ue[c];
-                    usbuf[half + c * 32 + lane] = uo[c];
-                }
-            }
-        }
-        __syncthreads();
-        if (warp == 0) {
-            #pragma unroll
-            for (int c = 0; c < MAX_HALF / 32; c++) {
-                if (c < nchunk) {
-                    ue[c] += usbuf[c * 32 + lane];
-                    uo[c] += usbuf[half + c * 32 + lane];
-                }
-            }
-        }
-        __syncthreads();
-    }
-    if (warp == 0) {
+// Coded value accumulation for one KV head/token split. Warps own disjoint
+// 32-byte chunks of the layer slice, so there is no cross-warp race and no
+// duplicated byte load inside the block. The stored partials are the raw
+// nibble moments sum_t p*x; kvbits_output converts them with the coded mass.
+template<int G, int CMAX>
+__global__ void kvbits_accum_coded(
+        const uint8_t* __restrict__ zp,
+        const float* __restrict__ probs,
+        float* __restrict__ part_u,       // [split, H_q, r_layer]
+        int half, int r_layer,
+        int n, int n_e, int stride, int g2, int s2, int nsplit)
+{
+    const int kvh = blockIdx.x, split = blockIdx.y;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int nwarp = blockDim.x >> 5;
+    const int chunk = (n + nsplit - 1) / nsplit;
+    const int tstart = split * chunk;
+    const int tend = min(n, tstart + chunk);
+    const int nchunk = half / 32;
+    const int rown = n + n_e;
+    const int H_q = gridDim.x * G;
+    const int TILE = 128;
+    __shared__ float ps[128 * MAXG];
+
+    float ue[CMAX][G], uo[CMAX][G];
+    #pragma unroll
+    for (int c = 0; c < CMAX; c++)
         #pragma unroll
-        for (int c = 0; c < MAX_HALF / 32; c++) {
-            if (c < nchunk) {
-                us[c * 32 + lane] = ue[c];
-                us[half + c * 32 + lane] = uo[c];
+        for (int hh = 0; hh < G; hh++) { ue[c][hh] = 0.f; uo[c][hh] = 0.f; }
+
+    for (int base = tstart; base < tend; base += TILE) {
+        const int tw = min(TILE, tend - base);
+        // All warps consume the same token stream. Stage a tile of the G
+        // probability rows once per block instead of having every lane in
+        // every warp re-load the same broadcast values from global memory.
+        for (int idx = tid; idx < G * TILE; idx += blockDim.x) {
+            const int hh = idx >> 7, ti = idx & 127;
+            const int t = base + ti;
+            ps[idx] = (ti < tw) ? probs[(size_t)(kvh * G + hh) * rown + t] : 0.f;
+        }
+        __syncthreads();
+
+        for (int ti = 0; ti < tw; ti++) {
+            const int t = base + ti;
+            float p[G];
+            #pragma unroll
+            for (int hh = 0; hh < G; hh++) p[hh] = ps[hh * TILE + ti];
+
+            #pragma unroll
+            for (int cj = 0; cj < CMAX; cj++) {
+                const int c = warp + nwarp * cj;
+                if (c < nchunk) {
+                    const int b = c * 32 + lane;
+                    const int raw = s2 + (b - g2);
+                    const int wrap = (raw >= stride) ? (stride - g2) : 0;
+                    const int bi = (b < g2) ? b : raw - wrap;
+                    const uint8_t byte = __ldg(zp + (size_t)t * stride + bi);
+                    const float lo = (float)(byte & 15);
+                    const float hi = (float)(byte >> 4);
+                    #pragma unroll
+                    for (int hh = 0; hh < G; hh++) {
+                        ue[cj][hh] = fmaf(p[hh], lo, ue[cj][hh]);
+                        uo[cj][hh] = fmaf(p[hh], hi, uo[cj][hh]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int cj = 0; cj < CMAX; cj++) {
+        const int c = warp + nwarp * cj;
+        if (c < nchunk) {
+            const int b = c * 32 + lane;
+            #pragma unroll
+            for (int hh = 0; hh < G; hh++) {
+                const int h = kvh * G + hh;
+                float* dst = part_u + ((size_t)split * H_q + h) * r_layer;
+                dst[b] = ue[cj][hh];
+                dst[half + b] = uo[cj][hh];
             }
         }
     }
+}
+
+// Vectorized contiguous-slice variant of the coded value accumulation.
+// One warp owns a 128-byte chunk; each lane owns four consecutive bytes.
+template<int G, int CMAX>
+__global__ void kvbits_accum_coded_vec(
+        const uint8_t* __restrict__ zp,
+        const float* __restrict__ probs,
+        float* __restrict__ part_u,
+        int half, int r_layer,
+        int n, int n_e, int stride, int nsplit)
+{
+    const int kvh = blockIdx.x, split = blockIdx.y;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int nwarp = blockDim.x >> 5;
+    const int chunk = (n + nsplit - 1) / nsplit;
+    const int tstart = split * chunk;
+    const int tend = min(n, tstart + chunk);
+    const int nvchunk = half / 128;
+    const int rown = n + n_e;
+    const int H_q = gridDim.x * G;
+    const int TILE = 128;
+    __shared__ float ps[128 * MAXG];
+
+    float ue[CMAX][4][G], uo[CMAX][4][G];
+    #pragma unroll
+    for (int c = 0; c < CMAX; c++)
+        #pragma unroll
+        for (int j = 0; j < 4; j++)
+            #pragma unroll
+            for (int hh = 0; hh < G; hh++) { ue[c][j][hh] = 0.f; uo[c][j][hh] = 0.f; }
+
+    for (int base = tstart; base < tend; base += TILE) {
+        const int tw = min(TILE, tend - base);
+        for (int idx = tid; idx < G * TILE; idx += blockDim.x) {
+            const int hh = idx >> 7, ti = idx & 127;
+            const int t = base + ti;
+            ps[idx] = (ti < tw) ? probs[(size_t)(kvh * G + hh) * rown + t] : 0.f;
+        }
+        __syncthreads();
+
+        for (int ti = 0; ti < tw; ti++) {
+            const int t = base + ti;
+            float p[G];
+            #pragma unroll
+            for (int hh = 0; hh < G; hh++) p[hh] = ps[hh * TILE + ti];
+
+            #pragma unroll
+            for (int cj = 0; cj < CMAX; cj++) {
+                const int vc = warp + nwarp * cj;
+                if (vc < nvchunk) {
+                    const int b0 = vc * 128 + lane * 4;
+                    const uint32_t pack = __ldg((const uint32_t*)(zp + (size_t)t * stride + b0));
+                    #pragma unroll
+                    for (int j = 0; j < 4; j++) {
+                        const uint32_t byte = (pack >> (8 * j)) & 255u;
+                        const float lo = (float)(byte & 15u);
+                        const float hi = (float)(byte >> 4);
+                        #pragma unroll
+                        for (int hh = 0; hh < G; hh++) {
+                            ue[cj][j][hh] = fmaf(p[hh], lo, ue[cj][j][hh]);
+                            uo[cj][j][hh] = fmaf(p[hh], hi, uo[cj][j][hh]);
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int cj = 0; cj < CMAX; cj++) {
+        const int vc = warp + nwarp * cj;
+        if (vc < nvchunk) {
+            const int b0 = vc * 128 + lane * 4;
+            #pragma unroll
+            for (int j = 0; j < 4; j++) {
+                #pragma unroll
+                for (int hh = 0; hh < G; hh++) {
+                    const int h = kvh * G + hh;
+                    float* dst = part_u + ((size_t)split * H_q + h) * r_layer;
+                    dst[b0 + j] = ue[cj][j][hh];
+                    dst[half + b0 + j] = uo[cj][j][hh];
+                }
+            }
+        }
+    }
+}
+
+// Sum token-split partials, reconstruct z = 2*x - 15 with the coded mass,
+// fold through W_V, and add the exact sink/window output.
+__global__ void kvbits_output(
+        const float* __restrict__ part_u,
+        const float* __restrict__ probs,
+        const float* __restrict__ cmass,
+        const float* __restrict__ vx,
+        const float* __restrict__ WV,
+        const float* __restrict__ sV,
+        const float* __restrict__ cV_f,
+        float* __restrict__ out,
+        int d, int r_layer, int g,
+        int n, int n_e, int nsplit)
+{
+    const int h = blockIdx.x, kvh = h / g;
+    const int tid = threadIdx.x;
+    const int H_q = gridDim.x;
+    __shared__ float us[MAX_R];
+    __shared__ float pex[MAX_NE];
+    __shared__ float red[NT];
+
+    const float cm = cmass[h];
+    for (int r = tid; r < r_layer; r += NT) {
+        float raw = 0.f;
+        for (int sp = 0; sp < nsplit; sp++)
+            raw += part_u[((size_t)sp * H_q + h) * r_layer + r];
+        us[r] = 2.f * raw - 15.f * cm;
+    }
+    for (int te = tid; te < n_e; te += NT)
+        pex[te] = probs[(size_t)h * (n + n_e) + n + te];
     __syncthreads();
 
-    // ---- fold u through W_V: thread (i, r-half), coalesced over i ----
     const float* wv = WV + (size_t)kvh * r_layer * d;
     const int k2 = tid / d;      // 2-way r split (d == 128, NT == 256)
     const int i = tid % d;
@@ -310,7 +588,7 @@ __global__ void kvbits_pass2(
     red[tid] = acc;
     __syncthreads();
     if (tid < d) {
-        float oc = (red[tid] + red[tid + d]) * sV[kvh] + cmass_s * cV_f[kvh * d + tid];
+        float oc = (red[tid] + red[tid + d]) * sV[kvh] + cm * cV_f[kvh * d + tid];
         const float* vr = vx + (size_t)kvh * n_e * d;
         float oe = 0.f;
         for (int te = 0; te < n_e; te++) oe += pex[te] * vr[(size_t)te * d + tid];
@@ -318,22 +596,87 @@ __global__ void kvbits_pass2(
     }
 }
 
-// ---- host wrapper: one decode step, two launches ----
+// ---- host wrapper: one decode step, optimized launch pipeline ----
 struct DecodeBufs {
     float *dq, *dkx_e, *dvx_e, *drope, *dWK, *dWV, *dsK, *dsV, *dcK, *dcV, *dmu;
     float *ds_all, *dm, *dsum, *dout;
+    float *dqhp, *dbias, *dcmass, *dpart_u;
     uint8_t *dzp;
 };
+
+static int kvbits_nsplit(int H_kv, int n) {
+    const int target_blocks = H_kv >= 4 ? 512 : 256;
+    const int want = max(1, target_blocks / H_kv);
+    const int cap = max(1, (n + 127) / 128);
+    return min(want, cap);
+}
+
 static void decode_launch(const DecodeParams& p, const DecodeBufs& b, float scale,
                           cudaStream_t stream = 0) {
-    kvbits_pass1<<<p.H_q, NT, 0, stream>>>(
-        b.dq, b.dzp, b.dkx_e, b.drope, b.dWK, b.dsK, b.dcK, b.dmu,
-        b.ds_all, b.dm, b.dsum, p.d, p.r_layer, p.r_layer / 2, p.H_q / p.H_kv,
-        p.n_coded, p.n_exact, p.stride, p.g2, p.s2, scale);
-    kvbits_pass2<<<p.H_q, NT, 0, stream>>>(
-        b.dzp, b.ds_all, b.dm, b.dsum, b.dvx_e, b.dWV, b.dsV, b.dcV, b.dout,
-        p.d, p.r_layer, p.r_layer / 2, p.H_q / p.H_kv,
-        p.n_coded, p.n_exact, p.stride, p.g2, p.s2);
+    const int g = p.H_q / p.H_kv;
+    const int half = p.r_layer / 2;
+    const int nsplit = kvbits_nsplit(p.H_kv, p.n_coded);
+
+    kvbits_fold<<<p.H_q, NT, 0, stream>>>(
+        b.dq, b.dkx_e, b.dWK, b.dsK, b.dcK, b.dmu, b.dqhp, b.dbias, b.ds_all,
+        p.d, p.r_layer, half, g,
+        p.n_coded, p.n_exact, b.drope != nullptr, scale);
+
+    const dim3 gs(p.H_kv, nsplit);
+    size_t shmem = (size_t)g * half * 2 * 4;
+    if (b.drope) shmem += (size_t)g * p.d * 4;
+    const bool vecslice = p.s2 == p.g2 && (p.stride & 3) == 0;
+    if (g == 4 && vecslice) {
+        kvbits_score_coded<4, true><<<gs, NT, shmem, stream>>>(
+            b.dq, b.dzp, b.drope, b.dqhp, b.dbias, b.ds_all,
+            p.d, half, g, p.n_coded, p.n_exact, p.stride, p.g2, p.s2, nsplit, scale);
+    } else if (g == 4) {
+        kvbits_score_coded<4, false><<<gs, NT, shmem, stream>>>(
+            b.dq, b.dzp, b.drope, b.dqhp, b.dbias, b.ds_all,
+            p.d, half, g, p.n_coded, p.n_exact, p.stride, p.g2, p.s2, nsplit, scale);
+    } else if (g == 16 && vecslice) {
+        kvbits_score_coded<16, true><<<gs, NT, shmem, stream>>>(
+            b.dq, b.dzp, b.drope, b.dqhp, b.dbias, b.ds_all,
+            p.d, half, g, p.n_coded, p.n_exact, p.stride, p.g2, p.s2, nsplit, scale);
+    } else if (g == 16) {
+        kvbits_score_coded<16, false><<<gs, NT, shmem, stream>>>(
+            b.dq, b.dzp, b.drope, b.dqhp, b.dbias, b.ds_all,
+            p.d, half, g, p.n_coded, p.n_exact, p.stride, p.g2, p.s2, nsplit, scale);
+    } else {
+        fprintf(stderr, "unsupported grouped score g=%d\n", g);
+        exit(1);
+    }
+
+    kvbits_softmax_norm<<<p.H_q, NT, 0, stream>>>(
+        b.ds_all, b.dm, b.dsum, b.dcmass, p.n_coded, p.n_exact);
+
+    const dim3 ga(p.H_kv, nsplit);
+    const int nchunk = half / 32;
+    const int nwpass = max(1, min(8, nchunk));
+    const int cmax = (nchunk + nwpass - 1) / nwpass;
+    const int pass2_threads = nwpass * 32;
+    const bool vecslice2 = p.s2 == p.g2 && (p.stride & 3) == 0 && (half & 127) == 0;
+    if (g == 4 && vecslice2 && half / 128 <= 8) {
+        const int nwv = max(1, min(8, half / 128));
+        kvbits_accum_coded_vec<4, 1><<<ga, nwv * 32, 0, stream>>>(
+            b.dzp, b.ds_all, b.dpart_u, half, p.r_layer,
+            p.n_coded, p.n_exact, p.stride, nsplit);
+    } else if (g == 4 && cmax == 3) {
+        kvbits_accum_coded<4, 3><<<ga, pass2_threads, 0, stream>>>(
+            b.dzp, b.ds_all, b.dpart_u, half, p.r_layer,
+            p.n_coded, p.n_exact, p.stride, p.g2, p.s2, nsplit);
+    } else if (g == 16 && cmax == 1) {
+        kvbits_accum_coded<16, 1><<<ga, pass2_threads, 0, stream>>>(
+            b.dzp, b.ds_all, b.dpart_u, half, p.r_layer,
+            p.n_coded, p.n_exact, p.stride, p.g2, p.s2, nsplit);
+    } else {
+        fprintf(stderr, "unsupported grouped geometry g=%d cmax=%d\n", g, cmax);
+        exit(1);
+    }
+
+    kvbits_output<<<p.H_q, NT, 0, stream>>>(
+        b.dpart_u, b.ds_all, b.dcmass, b.dvx_e, b.dWV, b.dsV, b.dcV, b.dout,
+        p.d, p.r_layer, g, p.n_coded, p.n_exact, nsplit);
 }
 
 // ===================================================================
@@ -501,6 +844,10 @@ static int run_validation(const std::string& dir) {
         CK(cudaMalloc(&b.dm, M.H_q * 4));
         CK(cudaMalloc(&b.dsum, M.H_q * 4));
         CK(cudaMalloc(&b.dout, (size_t)M.H_q * M.d * 4));
+        CK(cudaMalloc(&b.dqhp, (size_t)M.H_q * M.r_layer * 4));
+        CK(cudaMalloc(&b.dbias, M.H_q * 4));
+        CK(cudaMalloc(&b.dcmass, M.H_q * 4));
+        CK(cudaMalloc(&b.dpart_u, (size_t)kvbits_nsplit(M.H_kv, n) * M.H_q * M.r_layer * 4));
 
         decode_launch(p, b, scale);
         CK(cudaDeviceSynchronize());
@@ -533,6 +880,7 @@ static int run_validation(const std::string& dir) {
         cudaFree(b.dWK); cudaFree(b.dWV); cudaFree(b.dsK); cudaFree(b.dsV);
         cudaFree(b.dcK); cudaFree(b.dcV); cudaFree(b.dmu);
         cudaFree(b.ds_all); cudaFree(b.dm); cudaFree(b.dsum); cudaFree(b.dout);
+        cudaFree(b.dqhp); cudaFree(b.dbias); cudaFree(b.dcmass); cudaFree(b.dpart_u);
     }
     printf("KVBITS-%s worst_rel=%.3e worst_abs=%.3e %d/%d pass\n",
            npass == ncap && ncap ? "OK" : "FAIL", worst_rel, worst_abs, npass, ncap);
@@ -599,6 +947,10 @@ static int bench_geometry(const char* name, int H_q, int H_kv, int d, int r_laye
     CK(cudaMalloc(&b.dm, H_q * 4));
     CK(cudaMalloc(&b.dsum, H_q * 4));
     CK(cudaMalloc(&b.dout, (size_t)H_q * d * 4));
+    CK(cudaMalloc(&b.dqhp, (size_t)H_q * r_layer * 4));
+    CK(cudaMalloc(&b.dbias, H_q * 4));
+    CK(cudaMalloc(&b.dcmass, H_q * 4));
+    CK(cudaMalloc(&b.dpart_u, (size_t)kvbits_nsplit(H_kv, n_test) * H_q * r_layer * 4));
     float *dkx_f = dcopy(kx_full.data(), kx_full.size());
     float *dvx_f = dcopy(vx_full.data(), vx_full.size());
     float *ds_t = nullptr, *ds_ex = nullptr;
@@ -671,6 +1023,7 @@ static int bench_geometry(const char* name, int H_q, int H_kv, int d, int r_laye
     cudaFree(b.dWK); cudaFree(b.dWV); cudaFree(b.dsK); cudaFree(b.dsV);
     cudaFree(b.dcK); cudaFree(b.dcV); cudaFree(b.dmu);
     cudaFree(b.ds_all); cudaFree(b.dm); cudaFree(b.dsum); cudaFree(b.dout);
+    cudaFree(b.dqhp); cudaFree(b.dbias); cudaFree(b.dcmass); cudaFree(b.dpart_u);
     cudaFree(dkx_f); cudaFree(dvx_f); cudaFree(ds_t); cudaFree(ds_ex);
     return 0;
 }
