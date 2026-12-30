@@ -1,6 +1,7 @@
 #include "models.h"
 
 #include "llama-impl.h"
+#include "llama-kv-cache-kvbits.h"
 
 static const llm_tensor muse_glimmer_kvbits_layer_tensors[] = {
     LLM_TENSOR_KVBITS_WK,
@@ -269,6 +270,33 @@ void llama_model_muse_glimmer::load_arch_tensors(llama_model_loader &) {
     }
 }
 
+llama_memory_i * llama_model_muse_glimmer::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
+    if (params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && hparams.kvbits.n_codec > 0) {
+        GGML_ASSERT(hparams.swa_type != LLAMA_SWA_TYPE_NONE);
+
+        LLAMA_LOG_INFO("%s: using kvbits KV cache memory\n", __func__);
+
+        return new llama_kv_cache_kvbits(
+                *this,
+                params.no_alloc,
+                params.type_k,
+                params.type_v,
+                !cparams.flash_attn,
+                cparams.offload_kqv,
+                params.swa_full,
+                cparams.kv_unified,
+                cparams.n_ctx_seq,
+                cparams.n_seq_max,
+                cparams.n_ubatch,
+                nullptr,
+                nullptr,
+                nullptr,
+                nullptr);
+    }
+
+    return llama_model_base::create_memory(params, cparams);
+}
+
 llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
     : llm_graph_context(params) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
@@ -285,7 +313,9 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
     cb(inpL, "embd_norm", -1);
 
     ggml_tensor * inp_pos = build_inp_pos();
-    auto * inp_attn = build_attn_inp_kv_iswa();
+    const bool use_kvbits = hparams.kvbits.n_codec > 0 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT;
+    auto * inp_attn_iswa   = use_kvbits ? nullptr : build_attn_inp_kv_iswa();
+    auto * inp_attn_kvbits = use_kvbits ? build_attn_inp_kv_kvbits() : nullptr;
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
     const float kq_scale = 1.0f / sqrtf(float(n_embd_head));
@@ -321,9 +351,15 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
             cb(Kcur, "Kcur_rope", il);
 
             // SDPA. wo is deferred; the gate goes between attn_out and o_proj.
-            cur = build_attn(inp_attn,
-                    NULL, NULL,
-                    Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+            if (use_kvbits) {
+                cur = build_attn(inp_attn_kvbits,
+                        NULL, NULL,
+                        Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+            } else {
+                cur = build_attn(inp_attn_iswa,
+                        NULL, NULL,
+                        Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+            }
             cb(cur, "attn_out", il);
 
             if (il == n_layer - 1 && inp_out_ids) {
