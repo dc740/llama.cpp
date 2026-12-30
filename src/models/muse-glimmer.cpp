@@ -1,32 +1,42 @@
 #include "models.h"
 
+#include "llama-impl.h"
+
+static const llm_tensor muse_glimmer_kvbits_layer_tensors[] = {
+    LLM_TENSOR_KVBITS_WK,
+    LLM_TENSOR_KVBITS_WK_PEAK,
+    LLM_TENSOR_KVBITS_WV,
+    LLM_TENSOR_KVBITS_WV_PEAK,
+    LLM_TENSOR_KVBITS_CK,
+    LLM_TENSOR_KVBITS_CV,
+    LLM_TENSOR_KVBITS_MU,
+    LLM_TENSOR_KVBITS_EF,
+    LLM_TENSOR_KVBITS_EF_PEAK,
+    LLM_TENSOR_KVBITS_ENC_BIAS,
+    LLM_TENSOR_KVBITS_BYTE_IDX,
+    LLM_TENSOR_KVBITS_VAR_IDX,
+    LLM_TENSOR_KVBITS_S2,
+};
+
+static bool muse_glimmer_kvbits_layer_present(const llama_model_loader & ml, const LLM_TN & tn, int il) {
+    for (const llm_tensor tensor : muse_glimmer_kvbits_layer_tensors) {
+        if (ml.get_tensor_meta(tn(tensor, il).str().c_str()) != nullptr) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 static bool muse_glimmer_kvbits_tensor_present(const llama_model_loader & ml, const LLM_TN & tn, int n_layer) {
     if (ml.get_tensor_meta(tn(LLM_TENSOR_KVBITS_E_BIAS).str().c_str()) != nullptr ||
         ml.get_tensor_meta(tn(LLM_TENSOR_KVBITS_CODEC_LAYERS).str().c_str()) != nullptr) {
         return true;
     }
 
-    static const llm_tensor per_layer[] = {
-        LLM_TENSOR_KVBITS_WK,
-        LLM_TENSOR_KVBITS_WK_PEAK,
-        LLM_TENSOR_KVBITS_WV,
-        LLM_TENSOR_KVBITS_WV_PEAK,
-        LLM_TENSOR_KVBITS_CK,
-        LLM_TENSOR_KVBITS_CV,
-        LLM_TENSOR_KVBITS_MU,
-        LLM_TENSOR_KVBITS_EF,
-        LLM_TENSOR_KVBITS_EF_PEAK,
-        LLM_TENSOR_KVBITS_ENC_BIAS,
-        LLM_TENSOR_KVBITS_BYTE_IDX,
-        LLM_TENSOR_KVBITS_VAR_IDX,
-        LLM_TENSOR_KVBITS_S2,
-    };
-
     for (int il = 0; il < n_layer; ++il) {
-        for (const llm_tensor tensor : per_layer) {
-            if (ml.get_tensor_meta(tn(tensor, il).str().c_str()) != nullptr) {
-                return true;
-            }
+        if (muse_glimmer_kvbits_layer_present(ml, tn, il)) {
+            return true;
         }
     }
 
@@ -71,12 +81,39 @@ void llama_model_muse_glimmer::load_arch_hparams(llama_model_loader & ml) {
         read_u32(LLM_KV_KVBITS_H_KV,        kvbits.h_kv);
         read_u32(LLM_KV_KVBITS_D,           kvbits.d);
 
-        std::vector<int32_t> codec_layers;
-        if (!ml.get_arr(LLM_KV_KVBITS_CODEC_LAYERS, codec_layers, false)) {
-            if (!missing.empty()) {
-                missing += ", ";
+        std::vector<int32_t> tensor_codec_layers;
+        std::bitset<LLAMA_MAX_LAYERS> tensor_seen;
+        for (int32_t il = 0; il < (int32_t) hparams.n_layer(); ++il) {
+            if (muse_glimmer_kvbits_layer_present(ml, tn, il)) {
+                tensor_seen[il] = true;
+                tensor_codec_layers.push_back(il);
             }
-            missing += kv(LLM_KV_KVBITS_CODEC_LAYERS);
+        }
+
+        std::vector<int32_t> metadata_codec_layers;
+        const bool has_metadata_codec_layers = ml.get_arr(LLM_KV_KVBITS_CODEC_LAYERS, metadata_codec_layers, false);
+
+        std::vector<int32_t> codec_layers;
+        if (has_metadata_codec_layers) {
+            std::bitset<LLAMA_MAX_LAYERS> metadata_seen;
+            for (const int32_t il : metadata_codec_layers) {
+                if (il < 0 || il >= (int32_t) hparams.n_layer()) {
+                    throw std::runtime_error(format("invalid kvbits codec layer %d for %u layers", il, hparams.n_layer()));
+                }
+                if (metadata_seen[il]) {
+                    throw std::runtime_error(format("invalid kvbits metadata: duplicate codec layer %d", il));
+                }
+                metadata_seen[il] = true;
+            }
+            for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+                if (metadata_seen[il] != tensor_seen[il]) {
+                    throw std::runtime_error(format("invalid kvbits metadata: codec layer list does not match codec tensors at layer %u", il));
+                }
+            }
+            codec_layers = metadata_codec_layers;
+        } else {
+            // The exporter writes the layer list as a tensor; infer it from tensor presence.
+            codec_layers = tensor_codec_layers;
         }
 
         if (!missing.empty()) {
@@ -137,6 +174,35 @@ void llama_model_muse_glimmer::load_arch_tensors(llama_model_loader &) {
     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
     output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, 0);
 
+    const auto create_kvbits_tensor = [&](const LLM_TN_IMPL & tensor_name, const std::initializer_list<int64_t> & ne, ggml_type type) {
+        ggml_tensor * tensor = create_tensor(tensor_name, ne, TENSOR_NOT_REQUIRED);
+        const std::string name = tensor_name.str();
+        if (tensor == nullptr) {
+            throw std::runtime_error(format("missing kvbits tensor '%s'", name.c_str()));
+        }
+        if (tensor->type != type) {
+            throw std::runtime_error(format("kvbits tensor '%s' has type %s, expected %s",
+                        name.c_str(), ggml_type_name(tensor->type), ggml_type_name(type)));
+        }
+        return tensor;
+    };
+
+    const auto log_kvbits_tensor = [](const ggml_tensor * tensor) {
+        LLAMA_LOG_INFO("kvbits tensor %-24s %-4s %s\n", ggml_get_name(tensor),
+                ggml_type_name(tensor->type), llama_format_tensor_shape(tensor).c_str());
+    };
+
+    const auto & kvbits = hparams.kvbits;
+    const bool has_kvbits = kvbits.n_codec > 0;
+    if (has_kvbits) {
+        kvbits_e_bias       = create_kvbits_tensor(tn(LLM_TENSOR_KVBITS_E_BIAS),       {(int64_t) kvbits.r},       GGML_TYPE_F32);
+        kvbits_codec_layers = create_kvbits_tensor(tn(LLM_TENSOR_KVBITS_CODEC_LAYERS), {(int64_t) kvbits.n_codec}, GGML_TYPE_I32);
+
+        log_kvbits_tensor(kvbits_e_bias);
+        log_kvbits_tensor(kvbits_codec_layers);
+    }
+
+    bool logged_kvbits_layer = false;
     for (int i = 0; i < n_layer; ++i) {
         auto & layer = layers[i];
 
@@ -163,6 +229,43 @@ void llama_model_muse_glimmer::load_arch_tensors(llama_model_loader &) {
         layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd, n_ff}, 0);
         layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff, n_embd}, 0);
         layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff}, 0);
+
+        if (has_kvbits && kvbits.is_codec[i]) {
+            const int64_t d       = kvbits.d;
+            const int64_t h_kv    = kvbits.h_kv;
+            const int64_t r_layer = kvbits.r_layer;
+
+            layer.kvbits.wk       = create_kvbits_tensor(tn(LLM_TENSOR_KVBITS_WK,       i), {r_layer, d, h_kv},           GGML_TYPE_F16);
+            layer.kvbits.wk_peak  = create_kvbits_tensor(tn(LLM_TENSOR_KVBITS_WK_PEAK,  i), {h_kv},                       GGML_TYPE_F32);
+            layer.kvbits.wv       = create_kvbits_tensor(tn(LLM_TENSOR_KVBITS_WV,       i), {d, r_layer, h_kv},           GGML_TYPE_F16);
+            layer.kvbits.wv_peak  = create_kvbits_tensor(tn(LLM_TENSOR_KVBITS_WV_PEAK,  i), {h_kv},                       GGML_TYPE_F32);
+            layer.kvbits.ck       = create_kvbits_tensor(tn(LLM_TENSOR_KVBITS_CK,       i), {d, h_kv},                    GGML_TYPE_F32);
+            layer.kvbits.cv       = create_kvbits_tensor(tn(LLM_TENSOR_KVBITS_CV,       i), {d, h_kv},                    GGML_TYPE_F32);
+            layer.kvbits.mu       = create_kvbits_tensor(tn(LLM_TENSOR_KVBITS_MU,       i), {d, h_kv},                    GGML_TYPE_F32);
+            layer.kvbits.ef       = create_kvbits_tensor(tn(LLM_TENSOR_KVBITS_EF,       i), {r_layer, 2*h_kv*d},          GGML_TYPE_F16);
+            layer.kvbits.ef_peak  = create_kvbits_tensor(tn(LLM_TENSOR_KVBITS_EF_PEAK,  i), {1},                          GGML_TYPE_F32);
+            layer.kvbits.enc_bias = create_kvbits_tensor(tn(LLM_TENSOR_KVBITS_ENC_BIAS, i), {r_layer},                    GGML_TYPE_F32);
+            layer.kvbits.byte_idx = create_kvbits_tensor(tn(LLM_TENSOR_KVBITS_BYTE_IDX, i), {r_layer/2},                  GGML_TYPE_I32);
+            layer.kvbits.var_idx  = create_kvbits_tensor(tn(LLM_TENSOR_KVBITS_VAR_IDX,  i), {r_layer},                    GGML_TYPE_I32);
+            layer.kvbits.s2       = create_kvbits_tensor(tn(LLM_TENSOR_KVBITS_S2,       i), {1},                          GGML_TYPE_I32);
+
+            if (!logged_kvbits_layer) {
+                log_kvbits_tensor(layer.kvbits.wk);
+                log_kvbits_tensor(layer.kvbits.wk_peak);
+                log_kvbits_tensor(layer.kvbits.wv);
+                log_kvbits_tensor(layer.kvbits.wv_peak);
+                log_kvbits_tensor(layer.kvbits.ck);
+                log_kvbits_tensor(layer.kvbits.cv);
+                log_kvbits_tensor(layer.kvbits.mu);
+                log_kvbits_tensor(layer.kvbits.ef);
+                log_kvbits_tensor(layer.kvbits.ef_peak);
+                log_kvbits_tensor(layer.kvbits.enc_bias);
+                log_kvbits_tensor(layer.kvbits.byte_idx);
+                log_kvbits_tensor(layer.kvbits.var_idx);
+                log_kvbits_tensor(layer.kvbits.s2);
+                logged_kvbits_layer = true;
+            }
+        }
     }
 }
 

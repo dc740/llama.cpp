@@ -276,6 +276,22 @@ struct llama_layer_switch_lora {
     struct ggml_tensor * b_down = nullptr;
 };
 
+struct llama_layer_kvbits {
+    struct ggml_tensor * wk       = nullptr;
+    struct ggml_tensor * wk_peak  = nullptr;
+    struct ggml_tensor * wv       = nullptr;
+    struct ggml_tensor * wv_peak  = nullptr;
+    struct ggml_tensor * ck       = nullptr;
+    struct ggml_tensor * cv       = nullptr;
+    struct ggml_tensor * mu       = nullptr;
+    struct ggml_tensor * ef       = nullptr;
+    struct ggml_tensor * ef_peak  = nullptr;
+    struct ggml_tensor * enc_bias = nullptr;
+    struct ggml_tensor * byte_idx = nullptr;
+    struct ggml_tensor * var_idx  = nullptr;
+    struct ggml_tensor * s2       = nullptr;
+};
+
 struct llama_layer {
     // normalization
     struct ggml_tensor * attn_norm       = nullptr;
@@ -697,6 +713,8 @@ struct llama_layer {
     struct llama_layer_nextn nextn;
 
     struct llama_layer_switch_lora switch_lora;
+
+    struct llama_layer_kvbits kvbits;
 };
 
 struct llama_device {
@@ -866,6 +884,10 @@ struct llama_model {
     struct ggml_tensor * output          = nullptr;
     struct ggml_tensor * output_b        = nullptr;
     struct ggml_tensor * output_norm_enc = nullptr;
+
+    // KVBits codec parameters shared by all compressed layers
+    struct ggml_tensor * kvbits_e_bias       = nullptr;
+    struct ggml_tensor * kvbits_codec_layers = nullptr;
 
     // NextN/MTP model-level projections
     struct ggml_tensor * nextn_proj_pre  = nullptr;
