@@ -3398,6 +3398,14 @@ ggml_type llama_kv_cache_context::type_v() const {
     return kv->type_v();
 }
 
+uint32_t llama_kv_cache_context::get_stream_base() const {
+    return sinfos.empty() ? 0 : sinfos[i_cur].s0;
+}
+
+uint32_t llama_kv_cache_context::get_stream_count() const {
+    return sinfos.empty() ? 1 : sinfos[i_cur].s1 - sinfos[i_cur].s0 + 1;
+}
+
 ggml_tensor * llama_kv_cache_context::get_k(ggml_context * ctx, int32_t il) const {
     return kv->get_k(ctx, il, n_kv, sinfos[i_cur]);
 }

@@ -469,6 +469,10 @@ public:
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
 
+    // stream range of the cache views built for the current ubatch
+    uint32_t get_stream_base() const;
+    uint32_t get_stream_count() const;
+
     ggml_type type_k() const;
     ggml_type type_v() const;
 

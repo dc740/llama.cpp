@@ -161,8 +161,29 @@ public:
     uint32_t get_n_seq_max() const;
     uint32_t get_flush_block() const;
 
+    // per-sequence coded-row capacity and rows ordered by position, as global rows in the code tensor
+    uint32_t get_n_code_rows_per_seq() const;
+    uint32_t get_n_coded(llama_seq_id seq_id) const;
+    bool is_coded(llama_seq_id seq_id, llama_pos pos) const;
+    void get_coded_rows(llama_seq_id seq_id, int32_t * dst) const;
+
+    // codec constants rotated into the exact-cache basis, or nullptr when that cache side is not rotated
+    ggml_tensor * get_wk_rot(int32_t il) const;
+    ggml_tensor * get_wv_rot(int32_t il) const;
+    ggml_tensor * get_ck_rot(int32_t il) const;
+    ggml_tensor * get_cv_rot(int32_t il) const;
+    ggml_tensor * get_mu_rot(int32_t il) const;
+
 private:
     friend class llama_kv_cache_kvbits_context;
+
+    struct codec_rot {
+        ggml_tensor * wk = nullptr;
+        ggml_tensor * wv = nullptr;
+        ggml_tensor * ck = nullptr;
+        ggml_tensor * cv = nullptr;
+        ggml_tensor * mu = nullptr;
+    };
 
     struct seq_state {
         std::set<llama_pos> sinks;
@@ -191,6 +212,9 @@ private:
 
     std::unique_ptr<llama_kvbits_code_state> code_state;
 
+    llama_memory_bufs codec_rot_bufs;
+    std::map<int32_t, codec_rot> codec_rots;
+
     std::vector<seq_state> seqs;
 
     // scratch state used only while kv_base->prepare() simulates a batch
@@ -205,6 +229,8 @@ private:
     const std::vector<seq_state> & active_seqs() const;
 
     bool can_evict_exact(const llama_kv_cells & cells, uint32_t idx) const;
+
+    void init_codec_rotation(const llama_model & model, const llama_hparams & hparams);
 
     void record_arrivals(std::vector<seq_state> & states, const llama_ubatch & ubatch) const;
     void plan_encode(std::vector<seq_state> & states, llama_kvbits_encode_plan & plan, llama_seq_id seq_id, uint32_t n_plan_max) const;

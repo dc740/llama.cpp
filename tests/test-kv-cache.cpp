@@ -29,7 +29,7 @@ static void init_model(llama_model & model, uint32_t n_layer) {
 }
 
 static void init_kvbits_model(llama_model & model, ggml_context * ctx, uint32_t sinks, uint32_t window, uint32_t flush_block,
-        ggml_type ef_type = GGML_TYPE_F16) {
+        ggml_type ef_type = GGML_TYPE_F16, int64_t d = 4) {
     init_model(model, 1);
 
     auto & kvbits = model.hparams.kvbits;
@@ -41,7 +41,7 @@ static void init_kvbits_model(llama_model & model, ggml_context * ctx, uint32_t 
     kvbits.window      = window;
     kvbits.flush_block = flush_block;
     kvbits.h_kv        = 1;
-    kvbits.d           = 4;
+    kvbits.d           = d;
     kvbits.n_codec     = 1;
     kvbits.is_codec[0] = 1;
     kvbits.codec_layers.fill(-1);
@@ -56,6 +56,11 @@ static void init_kvbits_model(llama_model & model, ggml_context * ctx, uint32_t 
     src.ef      = ggml_new_tensor_2d(ctx, ef_type, kvbits.r_layer, 2*kvbits.h_kv*kvbits.d);
     src.ef_peak = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
     src.var_idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kvbits.r_layer);
+    src.wk      = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kvbits.r_layer, kvbits.d, kvbits.h_kv);
+    src.wv      = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kvbits.d, kvbits.r_layer, kvbits.h_kv);
+    src.ck      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kvbits.d, kvbits.h_kv);
+    src.cv      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kvbits.d, kvbits.h_kv);
+    src.mu      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kvbits.d, kvbits.h_kv);
     model.kvbits_e_bias = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, kvbits.r);
 }
 
@@ -64,6 +69,47 @@ static void kvbits_set_test_peaks(const llama_model & model) {
     for (const auto & layer : model.layers) {
         if (layer.kvbits.ef_peak) {
             ggml_backend_tensor_set(layer.kvbits.ef_peak, &one, 0, sizeof(one));
+        }
+    }
+}
+
+static std::vector<float> tensor_read_f32(const ggml_tensor * tensor) {
+    std::vector<float> res(ggml_nelements(tensor));
+    ggml_backend_tensor_get(tensor, res.data(), 0, res.size()*sizeof(float));
+    return res;
+}
+
+static void tensor_write_f32(ggml_tensor * tensor, const std::vector<float> & data) {
+    GGML_ASSERT((size_t) ggml_nelements(tensor) == data.size());
+    ggml_backend_tensor_set(tensor, data.data(), 0, data.size()*sizeof(float));
+}
+
+static void make_test_hadamard(std::vector<float> & rot, int64_t n) {
+    rot.assign(n*n, 0.0f);
+    rot[0] = 1.0f/sqrtf((float) n);
+
+    for (int64_t step = 1; step < n; step *= 2) {
+        for (int64_t i = 0; i < step; ++i) {
+            for (int64_t j = 0; j < step; ++j) {
+                const float v = rot[i*n + j];
+                rot[(i + step)*n + j]          =  v;
+                rot[i*n + (j + step)]          =  v;
+                rot[(i + step)*n + (j + step)] = -v;
+            }
+        }
+    }
+}
+
+static void rotate_test_vec(std::vector<float> & x, const std::vector<float> & rot, int64_t n_rot) {
+    GGML_ASSERT(x.size()%(size_t) n_rot == 0);
+    const std::vector<float> src = x;
+    for (size_t b = 0; b < x.size(); b += n_rot) {
+        for (int64_t i = 0; i < n_rot; ++i) {
+            float acc = 0.0f;
+            for (int64_t j = 0; j < n_rot; ++j) {
+                acc += rot[i*n_rot + j]*src[b + j];
+            }
+            x[b + i] = acc;
         }
     }
 }
@@ -275,6 +321,25 @@ int main() {
                 GGML_ASSERT(shared.get_v_scale(1) == nullptr);
             }
         }
+    }
+
+    // cache views span the full stream range, including unused streams between active sequences
+    {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 1);
+
+        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, false, 32, 4, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+        llama_kv_cache::slot_info sinfo = {};
+        sinfo.s0 = 1;
+        sinfo.s1 = 3;
+        sinfo.strm = { 1, 3 };
+        sinfo.idxs = { { 0 }, { 0 } };
+
+        llama_kv_cache_context ctx(&kv, { sinfo }, { llama_ubatch{} });
+        GGML_ASSERT(ctx.get_stream_base() == 1);
+        GGML_ASSERT(ctx.get_stream_count() == 3);
     }
 
     // seq_rm removes [p0, p1) of one sequence, a negative bound is open
@@ -551,6 +616,115 @@ int main() {
         } catch (const std::runtime_error &) {
         }
         GGML_ASSERT(constructed);
+    }
+
+    // quantized-cache Hadamard rotations are folded into the codec constants once at memory construction
+    {
+        constexpr int64_t d = 128;
+
+        ggml_context_ptr ctx_weights(ggml_init({ 4u << 20, nullptr, true }));
+
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_MUSE_GLIMMER, llama_model_default_params()));
+        init_kvbits_model(*model, ctx_weights.get(), 2, 8, 4, GGML_TYPE_F32, d);
+
+        ggml_backend_buffer_ptr weights(ggml_backend_alloc_ctx_tensors_from_buft(ctx_weights.get(), ggml_backend_cpu_buffer_type()));
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx_weights.get()); t; t = ggml_get_next_tensor(ctx_weights.get(), t)) {
+            ggml_backend_tensor_memset(t, 0, 0, ggml_nbytes(t));
+        }
+
+        uint64_t rng = 1234567;
+        auto frand = [&]() {
+            rng = rng*6364136223846793005ULL + 1442695040888963407ULL;
+            return (float) ((rng >> 33) & 0xffffff)/(float) 0x800000 - 1.0f;
+        };
+        auto fill_random = [&](ggml_tensor * tensor, float scale) {
+            std::vector<float> data(ggml_nelements(tensor));
+            for (auto & v : data) {
+                v = scale*frand();
+            }
+            tensor_write_f32(tensor, data);
+        };
+
+        auto & kb = model->layers[0].kvbits;
+        fill_random(kb.wk, 0.08f);
+        fill_random(kb.wv, 0.08f);
+        fill_random(kb.ck, 0.04f);
+        fill_random(kb.cv, 0.04f);
+        fill_random(kb.mu, 0.04f);
+        kvbits_set_test_peaks(*model);
+
+        llama_kv_cache_kvbits kv(*model, false, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0,
+                false, false, false, true, 256, 1, 4, nullptr, nullptr, nullptr, nullptr);
+
+        GGML_ASSERT(kv.get_wk_rot(0) && kv.get_wv_rot(0) && kv.get_ck_rot(0) && kv.get_cv_rot(0) && kv.get_mu_rot(0));
+
+        std::vector<float> rot_k;
+        std::vector<float> rot_v;
+        make_test_hadamard(rot_k, 128);
+        make_test_hadamard(rot_v, 64);
+
+        const auto wk  = tensor_read_f32(kb.wk);
+        const auto wv  = tensor_read_f32(kb.wv);
+        const auto ck  = tensor_read_f32(kb.ck);
+        const auto cv  = tensor_read_f32(kb.cv);
+        const auto mu  = tensor_read_f32(kb.mu);
+        const auto wkr = tensor_read_f32(kv.get_wk_rot(0));
+        const auto wvr = tensor_read_f32(kv.get_wv_rot(0));
+        const auto ckr = tensor_read_f32(kv.get_ck_rot(0));
+        const auto cvr = tensor_read_f32(kv.get_cv_rot(0));
+        const auto mur = tensor_read_f32(kv.get_mu_rot(0));
+
+        const int64_t r_layer = kb.wk->ne[0];
+        std::vector<float> q(d), z(r_layer);
+        for (auto & v : q) v = 0.3f*frand();
+        for (auto & v : z) v = 0.3f*frand();
+
+        auto qr = q;
+        rotate_test_vec(qr, rot_k, 128);
+
+        auto dot_wk = [&](const std::vector<float> & qv, const std::vector<float> & w) {
+            float acc = 0.0f;
+            for (int64_t i = 0; i < d; ++i) {
+                for (int64_t r = 0; r < r_layer; ++r) {
+                    acc += qv[i]*w[r + r_layer*i]*z[r];
+                }
+            }
+            return acc;
+        };
+        GGML_ASSERT(fabsf(dot_wk(q, wk) - dot_wk(qr, wkr)) < 2e-5f);
+
+        auto dot_vec = [&](const std::vector<float> & qv, const std::vector<float> & x) {
+            float acc = 0.0f;
+            for (int64_t i = 0; i < d; ++i) {
+                acc += qv[i]*x[i];
+            }
+            return acc;
+        };
+        GGML_ASSERT(fabsf(dot_vec(q, ck) - dot_vec(qr, ckr)) < 2e-5f);
+        GGML_ASSERT(fabsf(dot_vec(q, mu) - dot_vec(qr, mur)) < 2e-5f);
+
+        std::vector<float> y0(d, 0.0f);
+        std::vector<float> y1(d, 0.0f);
+        for (int64_t i = 0; i < d; ++i) {
+            for (int64_t r = 0; r < r_layer; ++r) {
+                y0[i] += z[r]*wv[i + d*r];
+                y1[i] += z[r]*wvr[i + d*r];
+            }
+        }
+        rotate_test_vec(y0, rot_v, 64);
+        float max_diff = 0.0f;
+        for (int64_t i = 0; i < d; ++i) {
+            max_diff = std::max(max_diff, fabsf(y0[i] - y1[i]));
+        }
+        GGML_ASSERT(max_diff < 2e-5f);
+
+        auto cvr_dot = cv;
+        rotate_test_vec(cvr_dot, rot_v, 64);
+        max_diff = 0.0f;
+        for (int64_t i = 0; i < d; ++i) {
+            max_diff = std::max(max_diff, fabsf(cvr_dot[i] - cvr[i]));
+        }
+        GGML_ASSERT(max_diff < 2e-5f);
     }
 
     // kvbits encode plans and exact rows stay independent across sequences, in unified and per-sequence streams

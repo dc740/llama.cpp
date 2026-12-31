@@ -65,6 +65,10 @@ llama_kvbits_code_state::llama_kvbits_code_state(
     GGML_ASSERT(kvbits.r%2 == 0);
     GGML_ASSERT(n_seq_max > 0);
 
+    if (n_rows > (uint32_t) std::numeric_limits<int32_t>::max()) {
+        throw std::runtime_error("kvbits code cache is too large for i32 row indices");
+    }
+
     const int64_t r       = kvbits.r;
     const int64_t r_layer = kvbits.r_layer;
     const int64_t kv_dim  = 2*kvbits.h_kv*kvbits.d;
@@ -253,6 +257,60 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kvbits_code_state::memory_bre
 // llama_kv_cache_kvbits
 //
 
+uint32_t llama_kv_cache_kvbits::get_n_code_rows_per_seq() const {
+    return code_state->get_n_cells();
+}
+
+uint32_t llama_kv_cache_kvbits::get_n_coded(llama_seq_id seq_id) const {
+    GGML_ASSERT(seq_id >= 0 && (uint32_t) seq_id < seqs.size());
+
+    return (uint32_t) seqs[seq_id].coded.size();
+}
+
+bool llama_kv_cache_kvbits::is_coded(llama_seq_id seq_id, llama_pos pos) const {
+    GGML_ASSERT(seq_id >= 0 && (uint32_t) seq_id < seqs.size());
+
+    return seqs[seq_id].coded.count(pos) != 0;
+}
+
+void llama_kv_cache_kvbits::get_coded_rows(llama_seq_id seq_id, int32_t * dst) const {
+    GGML_ASSERT(seq_id >= 0 && (uint32_t) seq_id < seqs.size());
+
+    const auto & coded = seqs[seq_id].coded;
+    for (const auto & [pos, row] : coded) {
+        GGML_UNUSED(pos);
+
+        const int64_t dst_row = code_state->row_index(seq_id, row);
+        GGML_ASSERT(dst_row <= std::numeric_limits<int32_t>::max());
+        *dst++ = (int32_t) dst_row;
+    }
+}
+
+ggml_tensor * llama_kv_cache_kvbits::get_wk_rot(int32_t il) const {
+    const auto it = codec_rots.find(il);
+    return it == codec_rots.end() ? nullptr : it->second.wk;
+}
+
+ggml_tensor * llama_kv_cache_kvbits::get_wv_rot(int32_t il) const {
+    const auto it = codec_rots.find(il);
+    return it == codec_rots.end() ? nullptr : it->second.wv;
+}
+
+ggml_tensor * llama_kv_cache_kvbits::get_ck_rot(int32_t il) const {
+    const auto it = codec_rots.find(il);
+    return it == codec_rots.end() ? nullptr : it->second.ck;
+}
+
+ggml_tensor * llama_kv_cache_kvbits::get_cv_rot(int32_t il) const {
+    const auto it = codec_rots.find(il);
+    return it == codec_rots.end() ? nullptr : it->second.cv;
+}
+
+ggml_tensor * llama_kv_cache_kvbits::get_mu_rot(int32_t il) const {
+    const auto it = codec_rots.find(il);
+    return it == codec_rots.end() ? nullptr : it->second.mu;
+}
+
 void llama_kv_cache_kvbits::seq_state::clear() {
     sinks.clear();
     coded.clear();
@@ -303,7 +361,8 @@ llama_kv_cache_kvbits::llama_kv_cache_kvbits(
     n_ctx(kv_size),
     sinks(hparams.kvbits.sinks),
     window(hparams.kvbits.window),
-    flush_block(hparams.kvbits.flush_block) {
+    flush_block(hparams.kvbits.flush_block),
+    codec_rot_bufs(no_alloc) {
 
     GGML_ASSERT(hparams.kvbits.n_codec > 0);
     GGML_ASSERT(flush_block > 0);
@@ -369,6 +428,8 @@ llama_kv_cache_kvbits::llama_kv_cache_kvbits(
         return can_evict_exact(cells, idx);
     });
 
+    init_codec_rotation(model, hparams);
+
     LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells\n", __func__, size_swa);
 
     kv_swa = std::make_unique<llama_kv_cache>(
@@ -380,6 +441,174 @@ llama_kv_cache_kvbits::llama_kv_cache_kvbits(
 
     seqs.resize(n_seq_max);
     prepare_seqs.resize(n_seq_max);
+}
+
+static std::vector<float> kvbits_read_tensor_f32(const ggml_tensor * tensor) {
+    GGML_ASSERT(ggml_is_contiguous(tensor));
+    GGML_ASSERT(tensor->type == GGML_TYPE_F32 || tensor->type == GGML_TYPE_F16);
+
+    std::vector<float> res(ggml_nelements(tensor));
+
+    if (tensor->type == GGML_TYPE_F32) {
+        ggml_backend_tensor_get(tensor, res.data(), 0, res.size()*sizeof(float));
+        return res;
+    }
+
+    std::vector<ggml_fp16_t> tmp(res.size());
+    ggml_backend_tensor_get(tensor, tmp.data(), 0, tmp.size()*sizeof(ggml_fp16_t));
+    for (size_t i = 0; i < res.size(); ++i) {
+        res[i] = ggml_fp16_to_fp32(tmp[i]);
+    }
+
+    return res;
+}
+
+static void kvbits_write_tensor_f32(ggml_tensor * tensor, const std::vector<float> & data) {
+    GGML_ASSERT(tensor->type == GGML_TYPE_F32);
+    GGML_ASSERT((size_t) ggml_nelements(tensor) == data.size());
+
+    ggml_backend_tensor_set(tensor, data.data(), 0, data.size()*sizeof(float));
+}
+
+static void kvbits_rotate_dim0(std::vector<float> & data, int64_t n_dim0, int64_t n_rows, int64_t n_head, const std::vector<float> & rot) {
+    const int64_t n_rot = (int64_t) sqrtf((float) rot.size());
+    GGML_ASSERT(n_rot*n_rot == (int64_t) rot.size());
+    GGML_ASSERT(n_dim0%n_rot == 0);
+
+    const std::vector<float> src = data;
+    for (int64_t h = 0; h < n_head; ++h) {
+        for (int64_t row = 0; row < n_rows; ++row) {
+            for (int64_t b = 0; b < n_dim0; b += n_rot) {
+                for (int64_t i = 0; i < n_rot; ++i) {
+                    float acc = 0.0f;
+                    for (int64_t j = 0; j < n_rot; ++j) {
+                        acc += rot[i*n_rot + j]*src[(b + j) + n_dim0*(row + n_rows*h)];
+                    }
+                    data[(b + i) + n_dim0*(row + n_rows*h)] = acc;
+                }
+            }
+        }
+    }
+}
+
+static void kvbits_rotate_wk(std::vector<float> & data, int64_t r_layer, int64_t d, int64_t n_head, const std::vector<float> & rot) {
+    const int64_t n_rot = (int64_t) sqrtf((float) rot.size());
+    GGML_ASSERT(n_rot*n_rot == (int64_t) rot.size());
+    GGML_ASSERT(d%n_rot == 0);
+
+    const std::vector<float> src = data;
+    for (int64_t h = 0; h < n_head; ++h) {
+        for (int64_t r = 0; r < r_layer; ++r) {
+            for (int64_t b = 0; b < d; b += n_rot) {
+                for (int64_t i = 0; i < n_rot; ++i) {
+                    float acc = 0.0f;
+                    for (int64_t j = 0; j < n_rot; ++j) {
+                        acc += rot[i*n_rot + j]*src[r + r_layer*((b + j) + d*h)];
+                    }
+                    data[r + r_layer*((b + i) + d*h)] = acc;
+                }
+            }
+        }
+    }
+}
+
+void llama_kv_cache_kvbits::init_codec_rotation(const llama_model & model, const llama_hparams & hparams) {
+    const auto k_rot = kv_base->get_k_rot();
+    const auto v_rot = kv_base->get_v_rot();
+
+    bool needed = false;
+    for (int32_t il = 0; il < (int32_t) hparams.n_layer_all; ++il) {
+        if (hparams.kvbits.is_codec[il] && (k_rot[il] || v_rot[il])) {
+            needed = true;
+            break;
+        }
+    }
+    if (!needed) {
+        return;
+    }
+
+    ggml_init_params params = {
+        /*.mem_size   =*/ size_t(5*hparams.kvbits.n_codec*ggml_tensor_overhead()),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+
+    ggml_context_ptr ctx(ggml_init(params));
+    if (!ctx) {
+        throw std::runtime_error("failed to create ggml context for rotated kvbits constants");
+    }
+
+    for (int32_t il = 0; il < (int32_t) hparams.n_layer_all; ++il) {
+        if (!hparams.kvbits.is_codec[il]) {
+            continue;
+        }
+
+        const auto & kb = model.layers[il].kvbits;
+        auto & dst = codec_rots[il];
+
+        if (k_rot[il]) {
+            dst.wk = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, kb.wk->ne[0], kb.wk->ne[1], kb.wk->ne[2]);
+            dst.ck = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, kb.ck->ne[0], kb.ck->ne[1]);
+            dst.mu = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, kb.mu->ne[0], kb.mu->ne[1]);
+            ggml_format_name(dst.wk, "kvbits_wk_rot_l%d", il);
+            ggml_format_name(dst.ck, "kvbits_ck_rot_l%d", il);
+            ggml_format_name(dst.mu, "kvbits_mu_rot_l%d", il);
+        }
+
+        if (v_rot[il]) {
+            dst.wv = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, kb.wv->ne[0], kb.wv->ne[1], kb.wv->ne[2]);
+            dst.cv = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, kb.cv->ne[0], kb.cv->ne[1]);
+            ggml_format_name(dst.wv, "kvbits_wv_rot_l%d", il);
+            ggml_format_name(dst.cv, "kvbits_cv_rot_l%d", il);
+        }
+    }
+
+    ggml_backend_buffer_t buf = codec_rot_bufs.emplace(std::move(ctx), ggml_backend_cpu_buffer_type(), "rotated kvbits constants");
+    LLAMA_LOG_INFO("%s: %10s rotated codec constants size = %8.2f MiB\n", __func__,
+            ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+
+    if (codec_rot_bufs.no_alloc) {
+        return;
+    }
+
+    for (const auto & [il, dst] : codec_rots) {
+        const auto & kb = model.layers[il].kvbits;
+
+        if (dst.wk) {
+            const auto rot = kvbits_read_tensor_f32(k_rot[il]);
+            const int64_t r_layer = kb.wk->ne[0];
+            const int64_t d       = kb.wk->ne[1];
+            const int64_t n_head  = kb.wk->ne[2];
+
+            auto wk = kvbits_read_tensor_f32(kb.wk);
+            auto ck = kvbits_read_tensor_f32(kb.ck);
+            auto mu = kvbits_read_tensor_f32(kb.mu);
+
+            kvbits_rotate_wk(wk, r_layer, d, n_head, rot);
+            kvbits_rotate_dim0(ck, d, 1, n_head, rot);
+            kvbits_rotate_dim0(mu, d, 1, n_head, rot);
+
+            kvbits_write_tensor_f32(dst.wk, wk);
+            kvbits_write_tensor_f32(dst.ck, ck);
+            kvbits_write_tensor_f32(dst.mu, mu);
+        }
+
+        if (dst.wv) {
+            const auto rot = kvbits_read_tensor_f32(v_rot[il]);
+            const int64_t d      = kb.wv->ne[0];
+            const int64_t r_layer = kb.wv->ne[1];
+            const int64_t n_head = kb.wv->ne[2];
+
+            auto wv = kvbits_read_tensor_f32(kb.wv);
+            auto cv = kvbits_read_tensor_f32(kb.cv);
+
+            kvbits_rotate_dim0(wv, d, r_layer, n_head, rot);
+            kvbits_rotate_dim0(cv, d, 1, n_head, rot);
+
+            kvbits_write_tensor_f32(dst.wv, wv);
+            kvbits_write_tensor_f32(dst.cv, cv);
+        }
+    }
 }
 
 std::vector<llama_kv_cache_kvbits::seq_state> & llama_kv_cache_kvbits::active_seqs() {
@@ -950,6 +1179,9 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_kvbits::memory_break
         mb[buft_size.first] += buft_size.second;
     }
     for (const auto & buft_size : code_state->memory_breakdown()) {
+        mb[buft_size.first] += buft_size.second;
+    }
+    for (const auto & buft_size : codec_rot_bufs.memory_breakdown()) {
         mb[buft_size.first] += buft_size.second;
     }
     return mb;
