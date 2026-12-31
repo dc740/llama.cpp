@@ -43,15 +43,10 @@ def np_of(t):
     return t.detach().cpu().numpy()
 
 
-def ggml_shape(arr):
-    # ggml ne[] order is fastest-first; numpy row-major bytes are unchanged,
-    # so reversing the declared shape keeps the data layout contiguous-exact.
-    return list(arr.shape)[::-1]
-
-
 def add(w, name, arr):
     arr = np.ascontiguousarray(arr)
-    w.add_tensor(name, arr, raw_shape=ggml_shape(arr))
+    # GGUFWriter writes dimensions in reverse numpy order; no extra reversal here.
+    w.add_tensor(name, arr)
 
 
 def main():
@@ -109,7 +104,8 @@ def main():
         nchk += 1
         # regenerate the reference bytes for this tensor
         ref = reference_bytes(export, band, codec, name)
-        if ref is None or data.tobytes() != ref.tobytes():
+        shape_ok = ref is not None and tuple(int(x) for x in rt.shape) == tuple(int(x) for x in ref.shape[::-1])
+        if ref is None or not shape_ok or data.tobytes() != ref.tobytes():
             nbad += 1
             print(f'  MISMATCH {name}', flush=True)
     print(f'verify: {"PASS" if nbad == 0 else "FAIL"} ({nchk} tensors)', flush=True)
