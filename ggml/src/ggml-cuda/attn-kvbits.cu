@@ -12,7 +12,7 @@
 #define KVBITS_MAX_R    1536
 #define KVBITS_MAX_HALF (KVBITS_MAX_R/2)
 #define KVBITS_MAX_D    256
-#define KVBITS_MAX_NE   512
+#define KVBITS_MAX_NE   1024
 #define KVBITS_MAXG     16
 
 using kvbits_half_t = half;
