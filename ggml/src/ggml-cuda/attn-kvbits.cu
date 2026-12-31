@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 
 #define KVBITS_NT       256
 #define KVBITS_MAX_R    1536
@@ -877,6 +878,10 @@ void ggml_cuda_attn_kvbits(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 }
 
 bool ggml_cuda_attn_kvbits_supported(int device, const ggml_tensor * dst) {
+    if (getenv("GGML_CUDA_DISABLE_ATTN_KVBITS") != nullptr) {
+        return false;
+    }
+
     const ggml_tensor * q         = dst->src[0];
     const ggml_tensor * k         = dst->src[1];
     const ggml_tensor * v         = dst->src[2];
