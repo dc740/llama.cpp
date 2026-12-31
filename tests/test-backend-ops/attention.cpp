@@ -29,20 +29,22 @@ struct test_attn_kvbits : public test_case {
     const int64_t n_code_rows;
     const int32_t n_coded0;
     const int32_t n_coded1;
+    const bool cache_layout;
 
     test_attn_kvbits(ggml_type type_kv = GGML_TYPE_F32, ggml_type type_codec = GGML_TYPE_F16, ggml_type type_mask = GGML_TYPE_F16,
             int64_t d = 64, int64_t n_token = 5, int64_t n_head = 4, int64_t n_head_kv = 2,
             int64_t n_kv = 7, int64_t n_stream = 2, int64_t r_layer = 32, int64_t stride = 24,
-            int64_t n_code_rows = 8, int32_t n_coded0 = 2, int32_t n_coded1 = 3)
+            int64_t n_code_rows = 8, int32_t n_coded0 = 2, int32_t n_coded1 = 3, bool cache_layout = false)
         : type_kv(type_kv), type_codec(type_codec), type_mask(type_mask), d(d), n_token(n_token), n_head(n_head), n_head_kv(n_head_kv),
-          n_kv(n_kv), n_stream(n_stream), r_layer(r_layer), stride(stride), n_code_rows(n_code_rows), n_coded0(n_coded0), n_coded1(n_coded1) {
+          n_kv(n_kv), n_stream(n_stream), r_layer(r_layer), stride(stride), n_code_rows(n_code_rows), n_coded0(n_coded0), n_coded1(n_coded1),
+          cache_layout(cache_layout) {
         GGML_ASSERT(n_head%n_head_kv == 0);
         GGML_ASSERT(stride >= r_layer/2);
         GGML_ASSERT(n_code_rows >= n_coded0 + n_coded1);
     }
 
     std::string vars() override {
-        return VARS_TO_STR10(type_kv, type_codec, type_mask, d, n_token, n_head, n_head_kv, n_kv, n_stream, r_layer);
+        return VARS_TO_STR11(type_kv, type_codec, type_mask, d, n_token, n_head, n_head_kv, n_kv, n_stream, r_layer, cache_layout);
     }
 
     int64_t n_meta() const {
@@ -53,6 +55,16 @@ struct test_attn_kvbits : public test_case {
         ggml_tensor * q         = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, n_token, n_head, 1);
         ggml_tensor * k         = ggml_new_tensor_4d(ctx, type_kv, d, n_kv, n_head_kv, n_stream);
         ggml_tensor * v         = ggml_new_tensor_4d(ctx, type_kv, d, n_kv, n_head_kv, n_stream);
+
+        if (cache_layout) {
+            // llama_kv_cache rows are n_embd_gqa wide, with heads at offsets inside each row.
+            for (ggml_tensor * t : { k, v }) {
+                t->nb[1] = ggml_row_size(t->type, d*n_head_kv);
+                t->nb[2] = ggml_row_size(t->type, d);
+                t->nb[3] = ggml_row_size(t->type, d*n_head_kv*n_kv);
+            }
+        }
+
         ggml_tensor * mask      = ggml_new_tensor_4d(ctx, type_mask, n_kv, n_token, 1, 1);
         ggml_tensor * codes     = ggml_new_tensor_2d(ctx, GGML_TYPE_I8, stride, n_code_rows);
         ggml_tensor * code_meta = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_meta(), 3);
@@ -1412,6 +1424,8 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_attn_kvbits());
     test_cases.emplace_back(new test_attn_kvbits(GGML_TYPE_Q8_0, GGML_TYPE_F16, GGML_TYPE_F32));
     test_cases.emplace_back(new test_attn_kvbits(GGML_TYPE_Q4_0, GGML_TYPE_F16, GGML_TYPE_F32));
+    test_cases.emplace_back(new test_attn_kvbits(GGML_TYPE_Q4_0, GGML_TYPE_F16, GGML_TYPE_F32,
+        64, 5, 4, 2, 7, 2, 32, 24, 8, 2, 3, true));
     test_cases.emplace_back(new test_attn_kvbits(GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_F16,
         32, 3, 2, 1, 5, 1, 16, 12, 4, 0, 0));
 
