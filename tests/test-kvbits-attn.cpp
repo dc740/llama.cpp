@@ -1,7 +1,9 @@
-// test-kvbits-attn.cpp: validate the CPU kvbits fused attention op against an independent scalar reference.
+// test-kvbits-attn.cpp: validate the kvbits fused attention op against an independent scalar reference.
 
 #include "ggml.h"
 #include "ggml-cpu.h"
+#include "ggml-backend.h"
+#include "ggml-cpp.h"
 
 #include <algorithm>
 #include <cmath>
@@ -14,6 +16,8 @@
 #include <vector>
 
 static constexpr float LOG2E = 1.4426950408889634f;
+
+static ggml_backend_t g_backend = nullptr;
 
 static float frand(uint64_t & state) {
     state = state*6364136223846793005ULL + 1442695040888963407ULL;
@@ -117,11 +121,11 @@ static int64_t n_attn_params(int64_t n_head_kv, int64_t d) {
     return 2*n_head_kv + 2 + 2*n_head_kv*d;
 }
 
-static attn_case make_attn_case(const attn_shape & shape) {
+static attn_case make_attn_case(const attn_shape & shape, bool no_alloc = false) {
     ggml_init_params params = {
         /*.mem_size   =*/ size_t(128) << 20,
         /*.mem_buffer =*/ NULL,
-        /*.no_alloc   =*/ false,
+        /*.no_alloc   =*/ no_alloc,
     };
 
     attn_case res;
@@ -290,9 +294,9 @@ static void reference_attn(const attn_case & tc, std::vector<float> & out) {
     }
 }
 
-static bool compare_out(const char * name, const attn_case & tc, const std::vector<float> & expected, float tol) {
-    const int64_t n = ggml_nelements(tc.out);
-    const float * got = (const float *) tc.out->data;
+static bool compare_values(const char * name, int64_t n, const std::vector<float> & got, const std::vector<float> & expected, float tol) {
+    GGML_ASSERT((int64_t) got.size() == n);
+    GGML_ASSERT((int64_t) expected.size() == n);
 
     float max_abs = 0.0f;
     float max_rel = 0.0f;
@@ -324,15 +328,82 @@ static bool compare_out(const char * name, const attn_case & tc, const std::vect
     return ok;
 }
 
+static attn_shape shape_from_case(const attn_case & tc) {
+    return {
+        tc.q->ne[0], tc.q->ne[1], tc.q->ne[2], tc.k->ne[2], tc.k->ne[1], tc.k->ne[3],
+        tc.wk->ne[0], tc.codes->ne[0], tc.codes->ne[1], tc.meta->ne[1] - 1, tc.meta->ne[0],
+        tc.k->type, tc.wk->type, tc.mask ? tc.mask->type : GGML_TYPE_F32, tc.mask != nullptr,
+    };
+}
+
+static bool copy_tensor_to_backend(ggml_tensor * dst, const ggml_tensor * src) {
+    if (ggml_nbytes(dst) != ggml_nbytes(src)) {
+        printf("backend tensor size mismatch for %s\n", src->name);
+        return false;
+    }
+    ggml_backend_tensor_set(dst, src->data, 0, ggml_nbytes(src));
+    return true;
+}
+
+static bool compute_attn(attn_case & tc, std::vector<float> & got) {
+    const int64_t n = ggml_nelements(tc.out);
+    got.resize(n);
+
+    if (g_backend == nullptr) {
+        ggml_cgraph * gf = ggml_new_graph(tc.ctx);
+        ggml_build_forward_expand(gf, tc.out);
+        ggml_graph_compute_with_ctx(tc.ctx, gf, 4);
+        memcpy(got.data(), tc.out->data, n*sizeof(float));
+        return true;
+    }
+
+    attn_case btc = make_attn_case(shape_from_case(tc), true);
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(btc.ctx, g_backend));
+    if (!buf) {
+        printf("failed to allocate backend tensors\n");
+        return false;
+    }
+
+    bool copied = true;
+    copied = copy_tensor_to_backend(btc.q,        tc.q)        && copied;
+    copied = copy_tensor_to_backend(btc.k,        tc.k)        && copied;
+    copied = copy_tensor_to_backend(btc.v,        tc.v)        && copied;
+    copied = copy_tensor_to_backend(btc.codes,    tc.codes)    && copied;
+    copied = copy_tensor_to_backend(btc.meta,     tc.meta)     && copied;
+    copied = copy_tensor_to_backend(btc.wk,       tc.wk)       && copied;
+    copied = copy_tensor_to_backend(btc.wv,       tc.wv)       && copied;
+    copied = copy_tensor_to_backend(btc.params,   tc.params)   && copied;
+    copied = copy_tensor_to_backend(btc.byte_idx, tc.byte_idx) && copied;
+    if (tc.mask) {
+        copied = copy_tensor_to_backend(btc.mask, tc.mask) && copied;
+    }
+    if (!copied) {
+        return false;
+    }
+
+    ggml_cgraph * gf = ggml_new_graph(btc.ctx);
+    ggml_build_forward_expand(gf, btc.out);
+    const ggml_status status = ggml_backend_graph_compute(g_backend, gf);
+    if (status != GGML_STATUS_SUCCESS) {
+        printf("backend graph compute failed: %s\n", ggml_status_to_string(status));
+        return false;
+    }
+
+    ggml_backend_tensor_get(btc.out, got.data(), 0, n*sizeof(float));
+    return true;
+}
+
 static bool run_attn_case(const char * name, attn_case & tc, float tol = 5e-5f) {
-    ggml_cgraph * gf = ggml_new_graph(tc.ctx);
-    ggml_build_forward_expand(gf, tc.out);
-    ggml_graph_compute_with_ctx(tc.ctx, gf, 4);
+    std::vector<float> got;
+    if (!compute_attn(tc, got)) {
+        printf("%s: FAIL backend compute\n", name);
+        return false;
+    }
 
     std::vector<float> expected;
     reference_attn(tc, expected);
 
-    return compare_out(name, tc, expected, tol);
+    return compare_values(name, ggml_nelements(tc.out), got, expected, tol);
 }
 
 static void fill_weight(ggml_tensor * t, int64_t i0, int64_t i1, int64_t i2, float value) {
@@ -816,15 +887,17 @@ static bool test_golden_capture(const std::string & dir, int layer, const char *
     }
     fill_meta(tc.meta, meta);
 
-    ggml_cgraph * gf = ggml_new_graph(tc.ctx);
-    ggml_build_forward_expand(gf, tc.out);
-    ggml_graph_compute_with_ctx(tc.ctx, gf, 4);
+    std::vector<float> got;
+    if (!compute_attn(tc, got)) {
+        printf("golden decode L%d-%s-n%d: FAIL backend compute\n", layer, kind, n_coded);
+        return false;
+    }
 
     std::vector<float> expected(out_ref.begin(), out_ref.end());
     char name[128];
     snprintf(name, sizeof(name), "golden decode L%d-%s-n%d", layer, kind, n_coded);
 
-    return compare_out(name, tc, expected, 5e-5f);
+    return compare_values(name, ggml_nelements(tc.out), got, expected, 5e-5f);
 }
 
 static bool test_golden_captures(const std::string & dir) {
@@ -859,7 +932,55 @@ static bool test_golden_captures(const std::string & dir) {
     return ok;
 }
 
+static ggml_backend_ptr init_backend(const char * name) {
+    ggml_backend_load_all();
+
+    std::string names;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        const char * dev_name = ggml_backend_dev_name(dev);
+        if (!names.empty()) {
+            names += ", ";
+        }
+        names += dev_name;
+        if (strcmp(dev_name, name) == 0) {
+            ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
+            if (!backend) {
+                printf("failed to initialize backend %s\n", name);
+            }
+            return backend;
+        }
+    }
+
+    printf("no backend named %s (available: %s)\n", name, names.c_str());
+    return ggml_backend_ptr();
+}
+
 int main(int argc, char ** argv) {
+    const char * backend_name = nullptr;
+    const char * capture_dir = nullptr;
+
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "-b") == 0 && i + 1 < argc) {
+            backend_name = argv[++i];
+        } else if (capture_dir == nullptr) {
+            capture_dir = argv[i];
+        } else {
+            printf("usage: %s [-b backend-device] [muse-capture-dir]\n", argv[0]);
+            return 2;
+        }
+    }
+
+    ggml_backend_ptr backend;
+    if (backend_name) {
+        backend = init_backend(backend_name);
+        if (!backend) {
+            return 2;
+        }
+        g_backend = backend.get();
+        printf("test-kvbits-attn: backend %s\n", ggml_backend_name(g_backend));
+    }
+
     int nfail = 0;
 
     nfail += !test_ring_causal();
@@ -868,12 +989,8 @@ int main(int argc, char ** argv) {
     nfail += !test_f16_varied_geometry();
     nfail += !test_rotation_invariance();
 
-    if (argc > 2) {
-        printf("usage: %s [muse-capture-dir]\n", argv[0]);
-        return 2;
-    }
-    if (argc == 2) {
-        nfail += !test_golden_captures(argv[1]);
+    if (capture_dir) {
+        nfail += !test_golden_captures(capture_dir);
     }
 
     if (nfail != 0) {
