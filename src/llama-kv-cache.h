@@ -5,6 +5,7 @@
 #include "llama-kv-cells.h"
 #include "llama-memory.h"
 
+#include <functional>
 #include <memory>
 #include <set>
 #include <unordered_map>
@@ -179,8 +180,11 @@ public:
     ggml_type type_k() const;
     ggml_type type_v() const;
 
+    bool get_v_trans() const;
+
     std::vector<uint32_t> get_layer_ids() const;
     ggml_tensor * get_k_storage(int32_t il) const;
+    ggml_tensor * get_v_storage(int32_t il) const;
 
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 
@@ -231,9 +235,17 @@ public:
     // preparation API
     //
 
+    // optional eviction policy for occupied cells, used by compressed-memory wrappers
+    using cell_evict_cb = std::function<bool(const llama_kv_cells & cells, uint32_t idx)>;
+
+    // called before finding the slot of ubatch i during prepare()
+    using prepare_hook_cb = std::function<void(uint32_t i, const llama_ubatch & ubatch)>;
+
+    void set_cell_evict_cb(cell_evict_cb cb);
+
     // find places for the provided ubatches in the cache, returns the slot infos
     // return empty vector on failure
-    slot_info_vec_t prepare(const std::vector<llama_ubatch> & ubatches);
+    slot_info_vec_t prepare(const std::vector<llama_ubatch> & ubatches, const prepare_hook_cb & prepare_hook = nullptr);
 
     bool update(llama_context * lctx, bool do_shift, const stream_copy_info & sc_info);
 
@@ -371,6 +383,8 @@ private:
 
     // pending stream copies that will be applied during the next update
     stream_copy_info sc_info;
+
+    cell_evict_cb cell_evict;
 
     std::vector<kv_layer> layers;
 

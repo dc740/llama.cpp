@@ -917,7 +917,7 @@ llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool 
     return std::make_unique<llama_kv_cache_context>(this, lctx, do_shift, std::move(sc_info));
 }
 
-llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_ubatch> & ubatches) {
+llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_ubatch> & ubatches, const prepare_hook_cb & prepare_hook) {
     llama_kv_cache::slot_info_vec_t res;
 
     struct state_t {
@@ -933,48 +933,63 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
 
     bool success = true;
 
-    for (const auto & ubatch : ubatches) {
-        // only find a suitable slot for the ubatch. don't modify the cells yet
-        const auto sinfo_new = find_slot(ubatch, false);
-        if (sinfo_new.empty()) {
-            success = false;
-            break;
+    const auto rollback = [&]() {
+        // iterate backwards and restore the cells to their original state
+        for (auto it = states.rbegin(); it != states.rend(); ++it) {
+            const auto & sinfo = it->sinfo;
+
+            for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+                auto & cells = v_cells[sinfo.strm[s]];
+                auto & head  = v_heads[sinfo.strm[s]];
+
+                cells.set(sinfo.idxs[s], it->v_cells[s]);
+                head = it->v_heads_old[s];
+            }
         }
+    };
 
-        // remember the position that we found
-        res.push_back(sinfo_new);
+    try {
+        for (uint32_t i_ubatch = 0; i_ubatch < ubatches.size(); ++i_ubatch) {
+            const auto & ubatch = ubatches[i_ubatch];
 
-        // store the old state of the cells in the recovery stack
-        {
-            state_t state = { sinfo_new, v_heads, {} };
-
-            for (uint32_t s = 0; s < sinfo_new.n_stream(); ++s) {
-                auto & cells = v_cells[sinfo_new.strm[s]];
-
-                state.v_cells.push_back(cells.cp(sinfo_new.idxs[s]));
+            if (prepare_hook) {
+                prepare_hook(i_ubatch, ubatch);
             }
 
-            states.push_back(std::move(state));
-        }
+            // only find a suitable slot for the ubatch. don't modify the cells yet
+            const auto sinfo_new = find_slot(ubatch, false);
+            if (sinfo_new.empty()) {
+                success = false;
+                break;
+            }
 
-        // now emplace the ubatch
-        apply_ubatch(sinfo_new, ubatch);
+            // remember the position that we found
+            res.push_back(sinfo_new);
+
+            // store the old state of the cells in the recovery stack
+            {
+                state_t state = { sinfo_new, v_heads, {} };
+
+                for (uint32_t s = 0; s < sinfo_new.n_stream(); ++s) {
+                    auto & cells = v_cells[sinfo_new.strm[s]];
+
+                    state.v_cells.push_back(cells.cp(sinfo_new.idxs[s]));
+                }
+
+                states.push_back(std::move(state));
+            }
+
+            // now emplace the ubatch
+            apply_ubatch(sinfo_new, ubatch);
+        }
+    } catch (...) {
+        rollback();
+        throw;
     }
 
     GGML_ASSERT(!states.empty() || !success);
 
-    // iterate backwards and restore the cells to their original state
-    for (auto it = states.rbegin(); it != states.rend(); ++it) {
-        const auto & sinfo = it->sinfo;
-
-        for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
-            auto & cells = v_cells[sinfo.strm[s]];
-            auto & head  = v_heads[sinfo.strm[s]];
-
-            cells.set(sinfo.idxs[s], it->v_cells[s]);
-            head = it->v_heads_old[s];
-        }
-    }
+    rollback();
 
     if (!success) {
         return {};
@@ -1215,6 +1230,10 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                 //    - mask SWA, the cell must be masked for all of its sequences
                 bool can_use = cells.is_empty(idx);
 
+                if (!can_use && cell_evict) {
+                    can_use = cell_evict(cells, idx);
+                }
+
                 if (!can_use && cells.seq_count(idx) == 1) {
                     const llama_pos pos_cell = cells.pos_get(idx);
 
@@ -1351,20 +1370,23 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
     // note: we want to preserve the invariant that all positions between [pos_min, pos_max] for each sequence
     //       will be present in the cache. so we have to purge any position which is less than those we would overwrite
     //       ref: https://github.com/ggml-org/llama.cpp/pull/13746#issuecomment-2916057092
-    for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
-        if (seq_pos_max_rm[s] == -1) {
-            continue;
-        }
+    // compressed-memory wrappers use cell_evict for sparse retention, so this invariant does not apply to them
+    if (!cell_evict) {
+        for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            if (seq_pos_max_rm[s] == -1) {
+                continue;
+            }
 
-        GGML_ASSERT(s < seq_to_stream.size());
+            GGML_ASSERT(s < seq_to_stream.size());
 
-        auto & cells = v_cells[seq_to_stream[s]];
+            auto & cells = v_cells[seq_to_stream[s]];
 
-        if (cells.seq_pos_min(s) <= seq_pos_max_rm[s]) {
-            LLAMA_LOG_DEBUG("%s: purging positions [%d, %d] of sequence %d from KV cache\n",
-                    __func__, cells.seq_pos_min(s), seq_pos_max_rm[s], s);
+            if (cells.seq_pos_min(s) <= seq_pos_max_rm[s]) {
+                LLAMA_LOG_DEBUG("%s: purging positions [%d, %d] of sequence %d from KV cache\n",
+                        __func__, cells.seq_pos_min(s), seq_pos_max_rm[s], s);
 
-            seq_rm(s, cells.seq_pos_min(s), seq_pos_max_rm[s] + 1);
+                seq_rm(s, cells.seq_pos_min(s), seq_pos_max_rm[s] + 1);
+            }
         }
     }
 
@@ -1419,6 +1441,14 @@ ggml_type llama_kv_cache::type_v() const {
     return layers[0].v->type;
 }
 
+bool llama_kv_cache::get_v_trans() const {
+    return v_trans;
+}
+
+void llama_kv_cache::set_cell_evict_cb(cell_evict_cb cb) {
+    cell_evict = std::move(cb);
+}
+
 std::vector<uint32_t> llama_kv_cache::get_layer_ids() const {
     std::vector<uint32_t> res;
     res.reserve(layers.size());
@@ -1434,6 +1464,12 @@ ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
     const int32_t ikv = map_layer_ids.at(il);
 
     return layers[ikv].k;
+}
+
+ggml_tensor * llama_kv_cache::get_v_storage(int32_t il) const {
+    const int32_t ikv = map_layer_ids.at(il);
+
+    return layers[ikv].v;
 }
 
 const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {
