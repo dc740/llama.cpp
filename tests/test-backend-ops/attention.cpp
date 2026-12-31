@@ -2329,6 +2329,12 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
 
 void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cases) {
 
+    // Muse KVBits decode at production geometry.
+    for (int64_t n_coded : { 8192, 16384, 32768 }) {
+        test_cases.emplace_back(new test_attn_kvbits(GGML_TYPE_Q4_0, GGML_TYPE_F16, GGML_TYPE_F16,
+            128, 1, 32, 2, 676, 1, 384, 256, 32768, (int32_t) n_coded, 0, true));
+    }
+
     // Qwen3.8-Flash-Next pooled indexer prefill.
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_F32));
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_Q4_0));
