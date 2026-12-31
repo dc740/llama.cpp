@@ -959,6 +959,45 @@ void llm_graph_input_attn_kv_kvbits::set_input(const llama_ubatch * ubatch) {
     }
 
     mctx->get_swa()->set_input_attn_mask(self_attn_mask_swa, ubatch, cparams.causal_attn);
+
+    const auto & plan = mctx->get_encode_plan();
+
+    if (kvbits_k_src_idxs && kvbits_k_src_idxs->buffer) {
+        GGML_ASSERT(kvbits_k_src_idxs->ne[0] == (int64_t) plan.src_rows.size());
+        ggml_backend_tensor_set(kvbits_k_src_idxs, plan.src_rows.data(), 0, plan.src_rows.size()*sizeof(int32_t));
+    }
+
+    if (kvbits_v_src_idxs && kvbits_v_src_idxs->buffer) {
+        std::vector<int32_t> v_idxs;
+
+        const auto * kv_base = mctx->get_kv()->get_base();
+        if (kv_base->get_v_trans()) {
+            const int64_t kv_size = kv_base->get_size();
+            const int64_t n_embd  = hparams.n_embd_v_gqa_max();
+
+            v_idxs.resize(plan.src_rows.size()*n_embd);
+            for (size_t i = 0; i < plan.src_rows.size(); ++i) {
+                const int64_t row  = plan.src_rows[i];
+                const int64_t strm = row/kv_size;
+                const int64_t cell = row%kv_size;
+                const int64_t offs = strm*kv_size*n_embd;
+
+                for (int64_t j = 0; j < n_embd; ++j) {
+                    v_idxs[i*n_embd + j] = offs + j*kv_size + cell;
+                }
+            }
+        } else {
+            v_idxs = plan.src_rows;
+        }
+
+        GGML_ASSERT(kvbits_v_src_idxs->ne[0] == (int64_t) v_idxs.size());
+        ggml_backend_tensor_set(kvbits_v_src_idxs, v_idxs.data(), 0, v_idxs.size()*sizeof(int32_t));
+    }
+
+    if (kvbits_dst_idxs && kvbits_dst_idxs->buffer) {
+        GGML_ASSERT(kvbits_dst_idxs->ne[0] == (int64_t) plan.dst_rows.size());
+        ggml_backend_tensor_set(kvbits_dst_idxs, plan.dst_rows.data(), 0, plan.dst_rows.size()*sizeof(int64_t));
+    }
 }
 
 bool llm_graph_input_attn_kv_kvbits::can_reuse(const llm_graph_params & params) {
@@ -986,6 +1025,22 @@ bool llm_graph_input_attn_kv_kvbits::can_reuse(const llm_graph_params & params) 
 
     if (self_attn_mask_swa.raw && self_attn_mask_swa.raw->buffer) {
         res &= can_reuse_attn_mask(self_attn_mask_swa, mctx->get_swa(), params.ubatch, params.cparams);
+    }
+
+    const auto & plan = mctx->get_encode_plan();
+    const int64_t n_encode = plan.size();
+
+    res &= (kvbits_k_src_idxs == nullptr) == (n_encode == 0);
+    res &= (kvbits_v_src_idxs == nullptr) == (n_encode == 0);
+    res &= (kvbits_dst_idxs   == nullptr) == (n_encode == 0);
+
+    if (n_encode > 0 && kvbits_k_src_idxs && kvbits_v_src_idxs && kvbits_dst_idxs) {
+        const auto * kv_base = mctx->get_kv()->get_base();
+        const int64_t n_v = kv_base->get_v_trans() ? n_encode*hparams.n_embd_v_gqa_max() : n_encode;
+
+        res &= kvbits_k_src_idxs->ne[0] == n_encode;
+        res &= kvbits_v_src_idxs->ne[0] == n_v;
+        res &= kvbits_dst_idxs->ne[0]   == n_encode;
     }
 
     return res;
@@ -4450,6 +4505,25 @@ llm_graph_input_attn_kv_kvbits * llm_graph_context::build_attn_inp_kv_kvbits() c
 
     inp->self_k_rot_swa = mctx_cur->get_swa()->get_k_rot();
     inp->self_v_rot_swa = mctx_cur->get_swa()->get_v_rot();
+
+    const auto & plan = mctx_cur->get_encode_plan();
+    if (!plan.empty()) {
+        const int64_t n_encode = plan.size();
+        const bool v_trans = mctx_cur->get_kv()->get_base()->get_v_trans();
+        const int64_t n_v = v_trans ? n_encode*hparams.n_embd_v_gqa_max() : n_encode;
+
+        inp->kvbits_k_src_idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_encode);
+        inp->kvbits_v_src_idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_v);
+        inp->kvbits_dst_idxs   = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_encode);
+
+        ggml_set_input(inp->kvbits_k_src_idxs);
+        ggml_set_input(inp->kvbits_v_src_idxs);
+        ggml_set_input(inp->kvbits_dst_idxs);
+
+        ggml_set_name(inp->kvbits_k_src_idxs, "kvbits_encode_k_src_idxs");
+        ggml_set_name(inp->kvbits_v_src_idxs, "kvbits_encode_v_src_idxs");
+        ggml_set_name(inp->kvbits_dst_idxs,   "kvbits_encode_dst_idxs");
+    }
 
     return (llm_graph_input_attn_kv_kvbits *) res->add_input(std::move(inp));
 }

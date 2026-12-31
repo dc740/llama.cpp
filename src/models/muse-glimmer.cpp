@@ -3,6 +3,8 @@
 #include "llama-impl.h"
 #include "llama-kv-cache-kvbits.h"
 
+#include <algorithm>
+
 static const llm_tensor muse_glimmer_kvbits_layer_tensors[] = {
     LLM_TENSOR_KVBITS_WK,
     LLM_TENSOR_KVBITS_WK_PEAK,
@@ -129,9 +131,12 @@ void llama_model_muse_glimmer::load_arch_hparams(llama_model_loader & ml) {
         if (kvbits.r % 2 != 0 || kvbits.r_layer % 2 != 0) {
             throw std::runtime_error(format("invalid kvbits metadata: r and r_layer must be even, got %u and %u", kvbits.r, kvbits.r_layer));
         }
-        if (kvbits.h_kv != hparams.n_head_kv() || kvbits.d != hparams.n_embd_head_k()) {
-            throw std::runtime_error(format("invalid kvbits metadata: expected h_kv=%u and d=%u, got h_kv=%u and d=%u",
-                        hparams.n_head_kv(), hparams.n_embd_head_k(), kvbits.h_kv, kvbits.d));
+        if (kvbits.levels < 2 || kvbits.levels > 16 || kvbits.levels % 2 != 0) {
+            throw std::runtime_error(format("invalid kvbits metadata: levels must be even and in [2, 16], got %u", kvbits.levels));
+        }
+        if (kvbits.h_kv != hparams.n_head_kv() || kvbits.d != hparams.n_embd_head_k() || kvbits.d != hparams.n_embd_head_v()) {
+            throw std::runtime_error(format("invalid kvbits metadata: kvbits h_kv=%u, d=%u do not match model h_kv=%u, d_k=%u, d_v=%u",
+                        kvbits.h_kv, kvbits.d, hparams.n_head_kv(), hparams.n_embd_head_k(), hparams.n_embd_head_v()));
         }
         if (codec_layers.empty()) {
             throw std::runtime_error("invalid kvbits metadata: codec layer list is empty");
@@ -157,6 +162,10 @@ void llama_model_muse_glimmer::load_arch_hparams(llama_model_loader & ml) {
         }
 
         kvbits.n_codec = codec_layers.size();
+        std::fill(kvbits.codec_layers.begin(), kvbits.codec_layers.end(), -1);
+        for (size_t i = 0; i < codec_layers.size(); ++i) {
+            kvbits.codec_layers[i] = codec_layers[i];
+        }
 
         LLAMA_LOG_INFO("%s: kvbits: %u codec layers, r=%u, r_layer=%u, h_kv=%u, d=%u\n",
                 __func__, kvbits.n_codec, kvbits.r, kvbits.r_layer, kvbits.h_kv, kvbits.d);
@@ -243,7 +252,16 @@ void llama_model_muse_glimmer::load_arch_tensors(llama_model_loader &) {
             layer.kvbits.ck       = create_kvbits_tensor(tn(LLM_TENSOR_KVBITS_CK,       i), {d, h_kv},                    GGML_TYPE_F32);
             layer.kvbits.cv       = create_kvbits_tensor(tn(LLM_TENSOR_KVBITS_CV,       i), {d, h_kv},                    GGML_TYPE_F32);
             layer.kvbits.mu       = create_kvbits_tensor(tn(LLM_TENSOR_KVBITS_MU,       i), {d, h_kv},                    GGML_TYPE_F32);
-            layer.kvbits.ef       = create_kvbits_tensor(tn(LLM_TENSOR_KVBITS_EF,       i), {r_layer, 2*h_kv*d},          GGML_TYPE_F16);
+
+            layer.kvbits.ef = create_tensor(tn(LLM_TENSOR_KVBITS_EF, i), {r_layer, 2*h_kv*d}, TENSOR_NOT_REQUIRED);
+            if (layer.kvbits.ef == nullptr) {
+                throw std::runtime_error(format("missing kvbits tensor '%s'", tn(LLM_TENSOR_KVBITS_EF, i).str().c_str()));
+            }
+            if (layer.kvbits.ef->type != GGML_TYPE_F16 && layer.kvbits.ef->type != GGML_TYPE_F32) {
+                throw std::runtime_error(format("kvbits tensor '%s' has type %s, expected f16 or f32",
+                        tn(LLM_TENSOR_KVBITS_EF, i).str().c_str(), ggml_type_name(layer.kvbits.ef->type)));
+            }
+
             layer.kvbits.ef_peak  = create_kvbits_tensor(tn(LLM_TENSOR_KVBITS_EF_PEAK,  i), {1},                          GGML_TYPE_F32);
             layer.kvbits.enc_bias = create_kvbits_tensor(tn(LLM_TENSOR_KVBITS_ENC_BIAS, i), {r_layer},                    GGML_TYPE_F32);
             layer.kvbits.byte_idx = create_kvbits_tensor(tn(LLM_TENSOR_KVBITS_BYTE_IDX, i), {r_layer/2},                  GGML_TYPE_I32);
@@ -317,6 +335,74 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
     auto * inp_attn_iswa   = use_kvbits ? nullptr : build_attn_inp_kv_iswa();
     auto * inp_attn_kvbits = use_kvbits ? build_attn_inp_kv_kvbits() : nullptr;
     ggml_tensor * inp_out_ids = build_inp_out_ids();
+
+    if (use_kvbits) {
+        // source rows can be evicted by this ubatch, so the encode must precede the cache writes below
+        const auto & plan = inp_attn_kvbits->mctx->get_encode_plan();
+        if (!plan.empty()) {
+            const int64_t n_token = plan.size();
+            const int64_t kv_dim  = 2*hparams.kvbits.h_kv*hparams.kvbits.d;
+
+            auto * kv_exact   = inp_attn_kvbits->mctx->get_kv()->get_base();
+            auto * code_state = inp_attn_kvbits->mctx->get_code_state();
+
+            ggml_tensor * x = nullptr;
+
+            for (uint32_t ic = 0; ic < hparams.kvbits.n_codec; ++ic) {
+                const int32_t il = hparams.kvbits.codec_layers[ic];
+
+                ggml_tensor * k_cache = kv_exact->get_k_storage(il);
+                ggml_tensor * v_cache = kv_exact->get_v_storage(il);
+
+                const int64_t n_embd_k = k_cache->ne[0];
+                const int64_t n_embd_v = v_cache->ne[0];
+                const int64_t n_rows   = k_cache->ne[1]*k_cache->ne[2];
+
+                GGML_ASSERT(n_embd_k == (int64_t) hparams.kvbits.h_kv*hparams.kvbits.d);
+                GGML_ASSERT(n_embd_v == (int64_t) hparams.kvbits.h_kv*hparams.kvbits.d);
+                GGML_ASSERT(v_cache->ne[1]*v_cache->ne[2] == n_rows);
+
+                ggml_tensor * k_flat = ggml_reshape_2d(ctx0, k_cache, n_embd_k, n_rows);
+                ggml_tensor * k_rows = ggml_get_rows(ctx0, k_flat, inp_attn_kvbits->kvbits_k_src_idxs);
+                // exact rows are stored divided by the cache scale and Hadamard-rotated for quantized types; the rotation is self-inverse
+                if (ggml_tensor * scale = kv_exact->get_k_scale(il)) {
+                    k_rows = ggml_mul(ctx0, k_rows, scale);
+                }
+                if (inp_attn_kvbits->self_k_rot[il]) {
+                    k_rows = llama_mul_mat_hadamard(ctx0, k_rows, inp_attn_kvbits->self_k_rot[il]);
+                }
+
+                ggml_tensor * v_rows = nullptr;
+                if (kv_exact->get_v_trans()) {
+                    ggml_tensor * v_flat = ggml_reshape_2d(ctx0, v_cache, 1, ggml_nelements(v_cache));
+                    ggml_tensor * v_elem = ggml_get_rows(ctx0, v_flat, inp_attn_kvbits->kvbits_v_src_idxs);
+                    v_rows = ggml_reshape_2d(ctx0, v_elem, n_embd_v, n_token);
+                } else {
+                    ggml_tensor * v_flat = ggml_reshape_2d(ctx0, v_cache, n_embd_v, n_rows);
+                    v_rows = ggml_get_rows(ctx0, v_flat, inp_attn_kvbits->kvbits_v_src_idxs);
+                }
+                if (ggml_tensor * scale = kv_exact->get_v_scale(il)) {
+                    v_rows = ggml_mul(ctx0, v_rows, scale);
+                }
+                if (inp_attn_kvbits->self_v_rot[il]) {
+                    v_rows = llama_mul_mat_hadamard(ctx0, v_rows, inp_attn_kvbits->self_v_rot[il]);
+                }
+
+                ggml_tensor * x_layer = ggml_concat(ctx0, k_rows, v_rows, 0);
+                x_layer = ggml_reshape_3d(ctx0, x_layer, kv_dim, n_token, 1);
+
+                x = x == nullptr ? x_layer : ggml_concat(ctx0, x, x_layer, 2);
+            }
+
+            ggml_tensor * encoded = ggml_kvbits_encode(ctx0, x,
+                    code_state->get_ef(), code_state->get_ef_peak(), code_state->get_var_idx(), code_state->get_e_bias(),
+                    inp_attn_kvbits->kvbits_dst_idxs, code_state->get_codes(),
+                    hparams.kvbits.flush_block, hparams.kvbits.levels);
+
+            ggml_set_name(encoded, "kvbits_encode");
+            ggml_build_forward_expand(gf, encoded);
+        }
+    }
 
     const float kq_scale = 1.0f / sqrtf(float(n_embd_head));
 
