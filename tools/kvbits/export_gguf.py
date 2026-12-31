@@ -12,8 +12,8 @@ Tensor contract (ggml dimension order, ne[0] = fastest-varying):
     kvbits.l{il}.ck       F32 [d, H_kv]                 cK_f
     kvbits.l{il}.cv       F32 [d, H_kv]                 cV_f
     kvbits.l{il}.mu       F32 [d, H_kv]                 whitening mean
-    kvbits.l{il}.ef       F16 [r_layer, 2*H_kv*d]       whitening-folded encoder
-    kvbits.l{il}.ef_peak  F32 [1]
+    kvbits.l{il}.ef       F32 [r_layer, 2*H_kv*d]       whitening-folded encoder
+    kvbits.l{il}.ef_peak  F32 [1]                       unit scale
     kvbits.l{il}.enc_bias F32 [r_layer]
     kvbits.l{il}.byte_idx I32 [r_layer/2]
     kvbits.l{il}.var_idx  I32 [r_layer]
@@ -71,6 +71,7 @@ def main():
                       ('flush_block', 'flush_block'), ('h_kv', 'H_kv'), ('d', 'd'),
                       ('source_step', 'source_step')):
         w.add_uint32(f'kvbits.{key}', int(meta[mkey]))
+    w.add_key_value('kvbits.codec_layers', codec, gguf.GGUFValueType.ARRAY, gguf.GGUFValueType.INT32)
 
     n_written = 0
     for i, il in enumerate(codec):
@@ -82,9 +83,8 @@ def main():
         add(w, f'{p}.ck', export['cK_f'][i].detach().cpu().numpy())
         add(w, f'{p}.cv', export['cV_f'][i].detach().cpu().numpy())
         add(w, f'{p}.mu', export['mu'][i].detach().cpu().numpy())
-        add(w, f'{p}.ef', export['E_f']['f16'][i].detach().cpu().numpy())
-        peak = export['E_f']['peak'][i]
-        add(w, f'{p}.ef_peak', np.atleast_1d(peak.detach().cpu().numpy()).astype(np.float32))
+        add(w, f'{p}.ef', export['E_f']['f32'][i].detach().cpu().numpy())
+        add(w, f'{p}.ef_peak', np.ones(1, dtype=np.float32))
         add(w, f'{p}.enc_bias', export['enc_bias'][i].detach().cpu().numpy())
         add(w, f'{p}.byte_idx', band['byte_idx'][i].detach().cpu().numpy().astype(np.int32))
         add(w, f'{p}.var_idx', band['var_idx'][i].detach().cpu().numpy().astype(np.int32))
@@ -139,8 +139,8 @@ def reference_bytes(export, band, codec, name):
         'ck': lambda: export['cK_f'][i].detach().cpu().numpy(),
         'cv': lambda: export['cV_f'][i].detach().cpu().numpy(),
         'mu': lambda: export['mu'][i].detach().cpu().numpy(),
-        'ef': lambda: export['E_f']['f16'][i].detach().cpu().numpy(),
-        'ef_peak': lambda: np.atleast_1d(export['E_f']['peak'][i].detach().cpu().numpy()).astype(np.float32),
+        'ef': lambda: export['E_f']['f32'][i].detach().cpu().numpy(),
+        'ef_peak': lambda: np.ones(1, dtype=np.float32),
         'enc_bias': lambda: export['enc_bias'][i].detach().cpu().numpy(),
         'byte_idx': lambda: band['byte_idx'][i].detach().cpu().numpy().astype(np.int32),
         'var_idx': lambda: band['var_idx'][i].detach().cpu().numpy().astype(np.int32),
