@@ -15,6 +15,8 @@
 #define KVBITS_MAX_NE   512
 #define KVBITS_MAXG     16
 
+using kvbits_half_t = half;
+
 static __device__ __forceinline__ int32_t kvbits_meta_at(
         const int32_t * meta, int row, int col, size_t nb0, size_t nb1) {
     return *(const int32_t *)((const char *) meta + row*nb0 + col*nb1);
@@ -29,7 +31,7 @@ template<ggml_type type>
 static __device__ __forceinline__ float kvbits_load_weight(const char * ptr) {
     static_assert(type == GGML_TYPE_F16 || type == GGML_TYPE_F32);
     if constexpr (type == GGML_TYPE_F16) {
-        return __half2float(*(const half *) ptr);
+        return __half2float(*(const kvbits_half_t *) ptr);
     } else {
         return *(const float *) ptr;
     }
@@ -149,7 +151,7 @@ static __global__ void kvbits_fold_kernel(
         float mv = 0.0f;
         if (mask != nullptr) {
             const char * mp = mask + row*mask_nb0 + token*mask_nb1;
-            mv = mask_f16 ? __half2float(*(const half *) mp) : *(const float *) mp;
+            mv = mask_f16 ? __half2float(*(const kvbits_half_t *) mp) : *(const float *) mp;
         }
 
         float score = -INFINITY;
