@@ -393,7 +393,7 @@ static bool compute_attn(attn_case & tc, std::vector<float> & got) {
     return true;
 }
 
-static bool run_attn_case(const char * name, attn_case & tc, float tol = 5e-5f) {
+static bool run_attn_case(const char * name, attn_case & tc, float tol = 5e-5f, std::vector<float> * out = nullptr) {
     std::vector<float> got;
     if (!compute_attn(tc, got)) {
         printf("%s: FAIL backend compute\n", name);
@@ -403,6 +403,9 @@ static bool run_attn_case(const char * name, attn_case & tc, float tol = 5e-5f) 
     std::vector<float> expected;
     reference_attn(tc, expected);
 
+    if (out) {
+        *out = got;
+    }
     return compare_values(name, ggml_nelements(tc.out), got, expected, tol);
 }
 
@@ -748,11 +751,10 @@ static bool test_rotation_invariance() {
     rotate_dim0(ck, shape.d, 1, shape.n_head_kv, rot, n_rot);
     rotate_dim0(cv, shape.d, 1, shape.n_head_kv, rot, n_rot);
 
-    bool ok = run_attn_case("rotation invariance, unrotated reference", base);
-    ok = run_attn_case("rotation invariance, rotated inputs", rotc) && ok;
-
-    std::vector<float> out0((float *) base.out->data, (float *) base.out->data + ggml_nelements(base.out));
-    std::vector<float> out1((float *) rotc.out->data, (float *) rotc.out->data + ggml_nelements(rotc.out));
+    std::vector<float> out0;
+    std::vector<float> out1;
+    bool ok = run_attn_case("rotation invariance, unrotated reference", base, 5e-5f, &out0);
+    ok = run_attn_case("rotation invariance, rotated inputs", rotc, 5e-5f, &out1) && ok;
 
     rotate_dim0(out1.data(), shape.d, shape.n_head, shape.n_token, rot, n_rot);
 
