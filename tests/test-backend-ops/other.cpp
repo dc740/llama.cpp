@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <numeric>
 #include <random>
 #include <utility>
 
@@ -3945,12 +3946,90 @@ struct test_falcon : public test_llm {
     }
 };
 
+struct test_kvbits_encode : public test_case {
+    const ggml_type type;
+    const int64_t kv_dim;
+    const int64_t n_token;
+    const int64_t n_codec;
+    const int64_t r_layer;
+    const int64_t r;
+    const int32_t flush_block;
+    const int32_t levels;
+
+    test_kvbits_encode(ggml_type type, int64_t kv_dim, int64_t n_token, int64_t n_codec, int64_t r_layer, int64_t r, int32_t flush_block, int32_t levels)
+        : type(type), kv_dim(kv_dim), n_token(n_token), n_codec(n_codec), r_layer(r_layer), r(r), flush_block(flush_block), levels(levels) {}
+
+    std::string vars() override {
+        return VARS_TO_STR7(type, kv_dim, n_token, n_codec, r_layer, r, levels);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x       = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kv_dim, n_token, n_codec);
+        ggml_tensor * ef      = ggml_new_tensor_3d(ctx, type, r_layer, kv_dim, n_codec);
+        ggml_tensor * ef_peak = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_codec);
+        ggml_tensor * var_idx = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, r_layer, n_codec);
+        ggml_tensor * e_bias  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, r);
+        ggml_tensor * dst     = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_token);
+        ggml_tensor * codes   = ggml_new_tensor_2d(ctx, GGML_TYPE_I8, r/2, n_token);
+
+        ggml_set_name(x,       "x");
+        ggml_set_name(ef,      "ef");
+        ggml_set_name(ef_peak, "ef_peak");
+        ggml_set_name(var_idx, "var_idx");
+        ggml_set_name(e_bias,  "e_bias");
+        ggml_set_name(dst,     "dst");
+        ggml_set_name(codes,   "codes");
+
+        ggml_tensor * out = ggml_kvbits_encode(ctx, x, ef, ef_peak, var_idx, e_bias, dst, codes, flush_block, levels);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "x") == 0) {
+                init_tensor_uniform(t, -2.0f, 2.0f);
+            } else if (strcmp(t->name, "ef") == 0) {
+                init_tensor_uniform(t, -0.2f, 0.2f);
+            } else if (strcmp(t->name, "e_bias") == 0) {
+                init_tensor_uniform(t, -1.0f, 1.0f);
+            } else if (strcmp(t->name, "ef_peak") == 0) {
+                std::vector<float> data(n_codec);
+                for (int64_t i = 0; i < n_codec; ++i) {
+                    data[i] = 0.5f + 0.25f*i;
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+            } else if (strcmp(t->name, "var_idx") == 0) {
+                std::vector<int32_t> data(r_layer*n_codec);
+                for (int64_t l = 0; l < n_codec; ++l) {
+                    for (int64_t i = 0; i < r_layer; ++i) {
+                        data[i + r_layer*l] = (int32_t) ((i + l)%r);
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "dst") == 0) {
+                std::vector<int64_t> data(n_token);
+                std::iota(data.begin(), data.end(), 0);
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int64_t));
+            } else if (strcmp(t->name, "codes") == 0) {
+                ggml_backend_tensor_memset(t, 0, 0, ggml_nbytes(t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 #ifdef _MSC_VER
 // Workaround long compile time with msvc
 #pragma optimize("", off)
 #endif
 
 void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) {
+
+    test_cases.emplace_back(new test_kvbits_encode(GGML_TYPE_F16, 8, 4, 2, 8,  16, 2, 16));
+    test_cases.emplace_back(new test_kvbits_encode(GGML_TYPE_F32, 8, 4, 2, 8,  16, 2, 16));
+    test_cases.emplace_back(new test_kvbits_encode(GGML_TYPE_F16, 16, 8, 1, 12, 32, 4, 8));
 
     // unary ops
     test_cases.emplace_back(new test_unary_softplus_neg());

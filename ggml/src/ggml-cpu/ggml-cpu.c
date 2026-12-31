@@ -3042,6 +3042,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_gated_delta_net(params, tensor);
             } break;
+        case GGML_OP_KVBITS_ENCODE:
+            {
+                ggml_compute_forward_kvbits_encode(params, tensor);
+            } break;
         case GGML_OP_LIGHTNING_INDEXER:
             {
                 ggml_compute_forward_lightning_indexer(params, tensor);
@@ -3401,6 +3405,10 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_LIGHTNING_INDEXER:
             {
                 n_tasks = n_threads;
+            } break;
+        case GGML_OP_KVBITS_ENCODE:
+            {
+                n_tasks = MIN(n_threads, node->src[0]->ne[1]);
             } break;
         case GGML_OP_RWKV_WKV6:
         case GGML_OP_GATED_LINEAR_ATTN:
@@ -4008,6 +4016,11 @@ struct ggml_cplan ggml_graph_plan(
                     {
                         GGML_ABORT("fatal error");
                     }
+                case GGML_OP_KVBITS_ENCODE:
+                    {
+                        // per-thread shared-code accumulator plus one layer output row
+                        cur += sizeof(float)*(node->src[4]->ne[0] + node->src[1]->ne[0] + CACHE_LINE_SIZE_F32)*n_tasks;
+                    } break;
                 case GGML_OP_LIGHTNING_INDEXER:
                     {
                         // temp buffer for dequantizing lightning indexer keys

@@ -443,6 +443,8 @@ extern "C" {
 
         GGML_OP_SIGMOID_BACK,
 
+        GGML_OP_KVBITS_ENCODE,
+
         GGML_OP_COUNT,
     };
 
@@ -2555,6 +2557,28 @@ extern "C" {
             struct ggml_tensor  * k,
             struct ggml_tensor  * weights,
             struct ggml_tensor  * mask);
+
+    // KVBits shared-code encoder for complete flush_block token blocks:
+    //   x:       [kv_dim, n_token, n_codec] f32 exact K/V rows, kv_dim = K flatten || V flatten
+    //   ef:      [r_layer, kv_dim, n_codec] f16 or f32, scaled by ef_peak
+    //   ef_peak: [n_codec] f32
+    //   var_idx: [r_layer, n_codec] i32
+    //   e_bias:  [r] f32
+    //   dst_idxs: [n_token] i64 unique flattened destination rows in codes
+    //   codes:   [r/2, n_rows] i8 destination storage
+    // The result is a view of codes. Each token contributes sum_l scatter(x @ ef[l], var_idx[l]) plus e_bias once.
+    // The contribution is quantized with round half-to-even on the symmetric odd lattice and packed even-variable-low-nibble.
+    GGML_API struct ggml_tensor * ggml_kvbits_encode(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * ef,
+            struct ggml_tensor  * ef_peak,
+            struct ggml_tensor  * var_idx,
+            struct ggml_tensor  * e_bias,
+            struct ggml_tensor  * dst_idxs,
+            struct ggml_tensor  * codes,
+            int32_t               flush_block,
+            int32_t               levels);
 
     // DeepSeek V4 hyper-connections (ref. https://arxiv.org/pdf/2512.24880)
     // In short these operations are replacements for the original residual connection (x = transformer(x) + x)

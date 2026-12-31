@@ -1152,9 +1152,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SLEEP",
 
     "SIGMOID_BACK",
+
+    "KVBITS_ENCODE",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1269,9 +1271,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sleep(x)",
 
     "sigmoid_back(x)",
+
+    "kvbits_encode(x, ef, var_idx, codes)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6739,6 +6743,71 @@ struct ggml_tensor * ggml_lightning_indexer(
     result->src[1] = k;
     result->src[2] = weights;
     result->src[3] = mask;
+
+    return result;
+}
+
+// ggml_kvbits_encode
+
+struct ggml_tensor * ggml_kvbits_encode(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * ef,
+        struct ggml_tensor  * ef_peak,
+        struct ggml_tensor  * var_idx,
+        struct ggml_tensor  * e_bias,
+        struct ggml_tensor  * dst_idxs,
+        struct ggml_tensor  * codes,
+        int32_t               flush_block,
+        int32_t               levels) {
+    GGML_ASSERT(x->type == GGML_TYPE_F32);
+    GGML_ASSERT(ef->type == GGML_TYPE_F16 || ef->type == GGML_TYPE_F32);
+    GGML_ASSERT(ef_peak->type == GGML_TYPE_F32);
+    GGML_ASSERT(var_idx->type == GGML_TYPE_I32);
+    GGML_ASSERT(e_bias->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst_idxs->type == GGML_TYPE_I64);
+    GGML_ASSERT(codes->type == GGML_TYPE_I8);
+
+    GGML_ASSERT(flush_block > 0);
+    GGML_ASSERT(levels >= 2 && levels <= 16 && levels%2 == 0);
+
+    const int64_t kv_dim  = ef->ne[1];
+    const int64_t r_layer = ef->ne[0];
+    const int64_t n_codec = ef->ne[2];
+    const int64_t r       = e_bias->ne[0];
+
+    GGML_ASSERT(x->ne[0] == kv_dim);
+    GGML_ASSERT(x->ne[2] == n_codec);
+    GGML_ASSERT(x->ne[3] == 1);
+    GGML_ASSERT(ef->ne[3] == 1);
+    GGML_ASSERT(ef_peak->ne[0] == n_codec);
+    GGML_ASSERT(ggml_is_vector(ef_peak));
+    GGML_ASSERT(var_idx->ne[0] == r_layer);
+    GGML_ASSERT(var_idx->ne[1] == n_codec);
+    GGML_ASSERT(var_idx->ne[2] == 1);
+    GGML_ASSERT(var_idx->ne[3] == 1);
+    GGML_ASSERT(ggml_is_vector(e_bias));
+    GGML_ASSERT(ggml_is_vector(dst_idxs));
+    GGML_ASSERT(ggml_is_matrix(codes));
+    GGML_ASSERT(r > 0 && r%2 == 0);
+    GGML_ASSERT(codes->ne[0] == r/2);
+    GGML_ASSERT(dst_idxs->ne[0] == x->ne[1]);
+    GGML_ASSERT(x->ne[1]%flush_block == 0);
+    GGML_ASSERT(ggml_is_contiguous(codes));
+
+    struct ggml_tensor * result = ggml_view_tensor(ctx, codes);
+
+    ggml_set_op_params_i32(result, 0, flush_block);
+    ggml_set_op_params_i32(result, 1, levels);
+
+    result->op     = GGML_OP_KVBITS_ENCODE;
+    result->src[0] = x;
+    result->src[1] = ef;
+    result->src[2] = ef_peak;
+    result->src[3] = var_idx;
+    result->src[4] = e_bias;
+    result->src[5] = dst_idxs;
+    result->src[6] = codes;
 
     return result;
 }

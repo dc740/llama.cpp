@@ -12943,6 +12943,130 @@ void ggml_compute_forward_fwht(const ggml_compute_params * params, ggml_tensor *
     }
 }
 
+// ggml_compute_forward_kvbits_encode
+
+static inline float ggml_kvbits_encode_load_ef(const ggml_tensor * ef, const char * ptr) {
+    if (ef->type == GGML_TYPE_F16) {
+        return ggml_fp16_to_fp32(*(const ggml_fp16_t *) ptr);
+    }
+
+    GGML_ASSERT(ef->type == GGML_TYPE_F32);
+    return *(const float *) ptr;
+}
+
+static inline int32_t ggml_kvbits_encode_round_half_even(float x) {
+    const float lo = floorf(x);
+    const float frac = x - lo;
+
+    int32_t res = (int32_t) lo;
+    if (frac > 0.5f || (frac == 0.5f && (res & 1) != 0)) {
+        res += 1;
+    }
+
+    return res;
+}
+
+void ggml_compute_forward_kvbits_encode(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * x       = dst->src[0];
+    const ggml_tensor * ef      = dst->src[1];
+    const ggml_tensor * ef_peak = dst->src[2];
+    const ggml_tensor * var_idx = dst->src[3];
+    const ggml_tensor * e_bias  = dst->src[4];
+    const ggml_tensor * idxs    = dst->src[5];
+
+    GGML_ASSERT(dst->type == GGML_TYPE_I8);
+    GGML_ASSERT(x->type == GGML_TYPE_F32);
+    GGML_ASSERT(ef->type == GGML_TYPE_F16 || ef->type == GGML_TYPE_F32);
+    GGML_ASSERT(ef_peak->type == GGML_TYPE_F32);
+    GGML_ASSERT(var_idx->type == GGML_TYPE_I32);
+    GGML_ASSERT(e_bias->type == GGML_TYPE_F32);
+    GGML_ASSERT(idxs->type == GGML_TYPE_I64);
+    GGML_ASSERT(ggml_is_contiguous(dst));
+
+    const int32_t flush_block = ggml_get_op_params_i32(dst, 0);
+    const int32_t levels      = ggml_get_op_params_i32(dst, 1);
+    const int32_t top         = levels - 1;
+    const int32_t q_offset    = (16 - levels)/2;
+
+    const int64_t kv_dim  = x->ne[0];
+    const int64_t n_token = x->ne[1];
+    const int64_t n_codec = x->ne[2];
+    const int64_t r_layer = ef->ne[0];
+    const int64_t r       = e_bias->ne[0];
+    const int64_t stride  = dst->ne[0];
+
+    GGML_ASSERT(flush_block > 0);
+    GGML_ASSERT(levels >= 2 && levels <= 16 && levels%2 == 0);
+    GGML_ASSERT(n_token%flush_block == 0);
+    GGML_ASSERT(ef->ne[1] == kv_dim);
+    GGML_ASSERT(ef->ne[2] == n_codec);
+    GGML_ASSERT(var_idx->ne[0] == r_layer);
+    GGML_ASSERT(var_idx->ne[1] == n_codec);
+    GGML_ASSERT(idxs->ne[0] == n_token);
+    GGML_ASSERT(r > 0 && r%2 == 0);
+    GGML_ASSERT(stride == r/2);
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t dr = (n_token + nth - 1)/nth;
+    const int64_t t0 = dr*ith;
+    const int64_t t1 = MIN(t0 + dr, n_token);
+
+    const int64_t scratch_size = r + r_layer + CACHE_LINE_SIZE_F32;
+    float * scratch = (float *) params->wdata + ith*scratch_size;
+    float * h       = scratch;
+    float * y       = scratch + r;
+
+    const int64_t n_rows = ggml_nelements(dst)/stride;
+
+    for (int64_t t = t0; t < t1; ++t) {
+        std::fill(h, h + r, 0.0f);
+
+        for (int64_t l = 0; l < n_codec; ++l) {
+            std::fill(y, y + r_layer, 0.0f);
+
+            for (int64_t j = 0; j < kv_dim; ++j) {
+                const float xv = *(const float *)((const char *) x->data + j*x->nb[0] + t*x->nb[1] + l*x->nb[2]);
+                const char * ef_row = (const char *) ef->data + j*ef->nb[1] + l*ef->nb[2];
+
+                for (int64_t i = 0; i < r_layer; ++i) {
+                    y[i] += xv*ggml_kvbits_encode_load_ef(ef, ef_row + i*ef->nb[0]);
+                }
+            }
+
+            const float peak = *(const float *)((const char *) ef_peak->data + l*ef_peak->nb[0]);
+            for (int64_t i = 0; i < r_layer; ++i) {
+                const int32_t iv = *(const int32_t *)((const char *) var_idx->data + i*var_idx->nb[0] + l*var_idx->nb[1]);
+                GGML_ASSERT(iv >= 0 && iv < r);
+                h[iv] += y[i]*peak;
+            }
+        }
+
+        for (int64_t i = 0; i < r; ++i) {
+            h[i] += *(const float *)((const char *) e_bias->data + i*e_bias->nb[0]);
+        }
+
+        const int64_t row = *(const int64_t *)((const char *) idxs->data + t*idxs->nb[0]);
+        GGML_ASSERT(row >= 0 && row < n_rows);
+
+        uint8_t * out = (uint8_t *) dst->data + row*stride;
+        for (int64_t i = 0; i < r; i += 2) {
+            const float c0 = (h[i    ] + top)*0.5f;
+            const float c1 = (h[i + 1] + top)*0.5f;
+            const float v0 = !(c0 >= 0.0f) ? 0.0f : MIN(c0, (float) top);
+            const float v1 = !(c1 >= 0.0f) ? 0.0f : MIN(c1, (float) top);
+
+            const uint8_t n0 = (uint8_t) (ggml_kvbits_encode_round_half_even(v0) + q_offset);
+            const uint8_t n1 = (uint8_t) (ggml_kvbits_encode_round_half_even(v1) + q_offset);
+
+            out[i/2] = n0 | (n1 << 4);
+        }
+    }
+}
+
 // ggml_compute_forward_lightning_indexer
 
 void ggml_compute_forward_lightning_indexer(
