@@ -1,6 +1,8 @@
 """Fleet KV-cache footprint inventory from GGUF metadata — pure arithmetic, no GPU."""
 import sys
-sys.path.insert(0, '/home/dc/src/llama.cpp/gguf-py')
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'gguf-py'))
 from gguf import GGUFReader
 
 def inventory(path):

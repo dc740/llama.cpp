@@ -3,8 +3,6 @@
    KL ~ 0 from step 0 (proves exact-kv path reduces correctly)
 2. SUBSET: muse-pattern 1-in-4 codec layers trains — loss decreases
 """
-import sys
-sys.path.insert(0, '/home/dc/src/llama.cpp/tools/kvbits')
 import torch, time
 import numpy as np
 from transformers import AutoModelForCausalLM, AutoTokenizer

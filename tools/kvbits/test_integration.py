@@ -1,5 +1,3 @@
-import sys
-sys.path.insert(0, '/home/dc/src/llama.cpp/tools/kvbits')
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from train_codec import capture_hidden, qwen3_kv_from_hidden

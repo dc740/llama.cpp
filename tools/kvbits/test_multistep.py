@@ -1,5 +1,3 @@
-import sys
-sys.path.insert(0, '/home/dc/src/llama.cpp/tools/kvbits')
 import torch, time
 import numpy as np
 from transformers import AutoModelForCausalLM, AutoTokenizer
