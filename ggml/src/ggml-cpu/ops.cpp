@@ -13067,6 +13067,272 @@ void ggml_compute_forward_kvbits_encode(
     }
 }
 
+// ggml_compute_forward_attn_kvbits
+
+static inline float ggml_kvbits_attn_load_weight(const ggml_tensor * w, const char * ptr) {
+    if (w->type == GGML_TYPE_F16) {
+        return ggml_fp16_to_fp32(*(const ggml_fp16_t *) ptr);
+    }
+
+    GGML_ASSERT(w->type == GGML_TYPE_F32);
+    return *(const float *) ptr;
+}
+
+static inline float ggml_kvbits_attn_load_scalar(const ggml_tensor * t, const char * ptr) {
+    if (t->type == GGML_TYPE_F32) {
+        return *(const float *) ptr;
+    }
+    if (t->type == GGML_TYPE_F16) {
+        return ggml_fp16_to_fp32(*(const ggml_fp16_t *) ptr);
+    }
+    if (t->type == GGML_TYPE_BF16) {
+        return ggml_bf16_to_fp32(*(const ggml_bf16_t *) ptr);
+    }
+
+    ggml_to_float_t const to_float = ggml_get_type_traits(t->type)->to_float;
+    GGML_ASSERT(to_float != nullptr);
+    GGML_ASSERT(ggml_blck_size(t->type) == 1);
+
+    float res;
+    to_float(ptr, &res, 1);
+    return res;
+}
+
+static void ggml_kvbits_attn_load_row(const ggml_tensor * t, int64_t row, int64_t head, int64_t stream, float * out) {
+    const int64_t d = t->ne[0];
+    const char * base = (const char *) t->data + row*t->nb[1] + head*t->nb[2] + stream*t->nb[3];
+
+    if (t->nb[0] == ggml_type_size(t->type)) {
+        if (t->type == GGML_TYPE_F32) {
+            memcpy(out, base, d*sizeof(float));
+        } else {
+            ggml_to_float_t const to_float = ggml_get_type_traits(t->type)->to_float;
+            GGML_ASSERT(to_float != nullptr);
+            to_float(base, out, d);
+        }
+        return;
+    }
+
+    for (int64_t i = 0; i < d; ++i) {
+        out[i] = ggml_kvbits_attn_load_scalar(t, base + i*t->nb[0]);
+    }
+}
+
+static inline int32_t ggml_kvbits_attn_meta(const ggml_tensor * meta, int64_t row, int64_t col) {
+    return *(const int32_t *)((const char *) meta->data + row*meta->nb[0] + col*meta->nb[1]);
+}
+
+static inline float ggml_kvbits_attn_update_online(
+        float score,
+        float & m,
+        float & l,
+        float & lc,
+        float * u,
+        float * oe,
+        int64_t r_layer,
+        int64_t d) {
+    if (score > m) {
+        const float alpha = m == -INFINITY ? 0.0f : exp2f(m - score);
+        if (l != 0.0f) {
+            for (int64_t i = 0; i < r_layer; ++i) {
+                u[i] *= alpha;
+            }
+            for (int64_t i = 0; i < d; ++i) {
+                oe[i] *= alpha;
+            }
+            l  *= alpha;
+            lc *= alpha;
+        }
+        m = score;
+        return 1.0f;
+    }
+
+    return exp2f(score - m);
+}
+
+void ggml_compute_forward_attn_kvbits(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * q         = dst->src[0];
+    const ggml_tensor * k         = dst->src[1];
+    const ggml_tensor * v         = dst->src[2];
+    const ggml_tensor * mask      = dst->src[3];
+    const ggml_tensor * codes     = dst->src[4];
+    const ggml_tensor * code_meta = dst->src[5];
+    const ggml_tensor * wk        = dst->src[6];
+    const ggml_tensor * wv        = dst->src[7];
+    const ggml_tensor * cparams   = dst->src[8];
+    const ggml_tensor * byte_idx  = dst->src[9];
+
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(q->type == GGML_TYPE_F32);
+    GGML_ASSERT(codes->type == GGML_TYPE_I8);
+    GGML_ASSERT(code_meta->type == GGML_TYPE_I32);
+    GGML_ASSERT(cparams->type == GGML_TYPE_F32);
+    GGML_ASSERT(byte_idx->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_is_contiguous(dst));
+    GGML_ASSERT(ggml_is_contiguous(codes));
+
+    const int64_t d         = q->ne[0];
+    const int64_t n_token   = q->ne[1];
+    const int64_t n_head    = q->ne[2];
+    const int64_t n_head_kv = k->ne[2];
+    const int64_t n_kv      = k->ne[1];
+    const int64_t r_layer   = wk->ne[0];
+    const int64_t half      = r_layer/2;
+    const int64_t gqa       = n_head/n_head_kv;
+
+    GGML_ASSERT(n_head%n_head_kv == 0);
+    GGML_ASSERT(dst->ne[0] == d);
+    GGML_ASSERT(dst->ne[1] == n_head);
+    GGML_ASSERT(dst->ne[2] == n_token);
+    GGML_ASSERT(q->ne[3] == 1);
+
+    const float scale2 = 1.4426950408889634f/sqrtf((float) d);
+    const float log2e  = 1.4426950408889634f;
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t n_work = n_token*n_head;
+    const int64_t dr = (n_work + nth - 1)/nth;
+    const int64_t w0 = dr*ith;
+    const int64_t w1 = MIN(w0 + dr, n_work);
+
+    const int64_t scratch_size = 3*r_layer + 2*d + CACHE_LINE_SIZE_F32;
+    float * scratch = (float *) params->wdata + ith*scratch_size;
+    float * qh = scratch;
+    float * z  = qh + r_layer;
+    float * u  = z  + r_layer;
+    float * ke = u  + r_layer;
+    float * ve = ke + d;
+
+    const int64_t np_head = 2*n_head_kv;
+    const int64_t np_ck   = np_head + 2;
+    const int64_t np_cv   = np_ck + n_head_kv*d;
+
+    for (int64_t iw = w0; iw < w1; ++iw) {
+        const int64_t token = iw/n_head;
+        const int64_t h     = iw%n_head;
+        const int64_t hk    = h/gqa;
+
+        const int32_t seq_col = ggml_kvbits_attn_meta(code_meta, token, 0);
+        GGML_ASSERT(seq_col >= 0 && seq_col < code_meta->ne[1] - 1);
+
+        const int64_t meta_col = 1 + seq_col;
+        const int32_t stream   = ggml_kvbits_attn_meta(code_meta, 0, meta_col);
+        const int32_t n_coded  = ggml_kvbits_attn_meta(code_meta, 1, meta_col);
+
+        GGML_ASSERT(stream >= 0 && stream < k->ne[3]);
+        GGML_ASSERT(n_coded >= 0 && n_coded <= code_meta->ne[0] - 2);
+
+        const float * cp = (const float *) cparams->data;
+        const float wk_scale = cp[hk];
+        const float wv_scale = cp[n_head_kv + hk];
+        const float k_scale  = cp[2*n_head_kv];
+        const float v_scale  = cp[2*n_head_kv + 1];
+        const float * ck_eff = cp + np_ck + hk*d;
+        const float * cv     = cp + np_cv + hk*d;
+
+        const char * q_base = (const char *) q->data + token*q->nb[1] + h*q->nb[2];
+        GGML_ASSERT(q->nb[0] == sizeof(float));
+
+        const float * qp = (const float *) q_base;
+
+        std::fill(qh, qh + r_layer, 0.0f);
+        for (int64_t i = 0; i < d; ++i) {
+            const float qv = qp[i]*wk_scale;
+            const char * wk_col = (const char *) wk->data + i*wk->nb[1] + hk*wk->nb[2];
+            for (int64_t r = 0; r < r_layer; ++r) {
+                qh[r] += qv*ggml_kvbits_attn_load_weight(wk, wk_col + r*wk->nb[0]);
+            }
+        }
+
+        float ck = 0.0f;
+        for (int64_t i = 0; i < d; ++i) {
+            ck += qp[i]*ck_eff[i];
+        }
+
+        std::fill(u,  u  + r_layer, 0.0f);
+        std::fill(ve, ve + d,        0.0f);
+
+        float m  = -INFINITY;
+        float l  = 0.0f;
+        float lc = 0.0f;
+
+        for (int32_t t = 0; t < n_coded; ++t) {
+            const int32_t row_idx = ggml_kvbits_attn_meta(code_meta, 2 + t, meta_col);
+            GGML_ASSERT(row_idx >= 0 && row_idx < codes->ne[1]);
+
+            const uint8_t * row = (const uint8_t *) codes->data + (int64_t) row_idx*codes->nb[1];
+            for (int64_t ib = 0; ib < half; ++ib) {
+                const int32_t b = *(const int32_t *)((const char *) byte_idx->data + ib*byte_idx->nb[0]);
+                GGML_ASSERT(b >= 0 && b < codes->ne[0]);
+
+                const uint8_t byte = row[b];
+                z[ib]        = (float) ((byte & 15)*2 - 15);
+                z[half + ib] = (float) ((byte >> 4)*2 - 15);
+            }
+
+            float zdot;
+            ggml_vec_dot_f32((int) r_layer, &zdot, 0, qh, 0, z, 0, 1);
+
+            const float score = zdot + ck;
+            const float w = ggml_kvbits_attn_update_online(score, m, l, lc, u, ve, r_layer, d);
+            if (w != 0.0f) {
+                l  += w;
+                lc += w;
+                for (int64_t r = 0; r < r_layer; ++r) {
+                    u[r] += w*z[r];
+                }
+            }
+        }
+
+        for (int64_t row = 0; row < n_kv; ++row) {
+            float mv = 0.0f;
+            if (mask) {
+                const char * mp = (const char *) mask->data + row*mask->nb[0] + token*mask->nb[1];
+                mv = mask->type == GGML_TYPE_F16 ? ggml_fp16_to_fp32(*(const ggml_fp16_t *) mp) : *(const float *) mp;
+                if (mv == -INFINITY) {
+                    continue;
+                }
+            }
+
+            ggml_kvbits_attn_load_row(k, row, hk, stream, ke);
+
+            float qk;
+            ggml_vec_dot_f32((int) d, &qk, 0, qp, 0, ke, 0, 1);
+
+            const float score = scale2*k_scale*qk + log2e*mv;
+            const float w = ggml_kvbits_attn_update_online(score, m, l, lc, u, ve, r_layer, d);
+
+            l += w;
+            if (w != 0.0f) {
+                ggml_kvbits_attn_load_row(v, row, hk, stream, ke);
+
+                const float wv_exact = w*v_scale;
+                for (int64_t i = 0; i < d; ++i) {
+                    ve[i] += wv_exact*ke[i];
+                }
+            }
+        }
+
+
+        const float inv_l = l == 0.0f ? 0.0f : 1.0f/l;
+        for (int64_t i = 0; i < d; ++i) {
+            float acc = 0.0f;
+            const char * wv_col = (const char *) wv->data + i*wv->nb[0] + hk*wv->nb[2];
+            for (int64_t r = 0; r < r_layer; ++r) {
+                acc += u[r]*ggml_kvbits_attn_load_weight(wv, wv_col + r*wv->nb[1]);
+            }
+
+            acc = acc*wv_scale + lc*cv[i] + ve[i];
+
+            *(float *)((char *) dst->data + i*dst->nb[0] + h*dst->nb[1] + token*dst->nb[2]) = acc*inv_l;
+        }
+    }
+}
+
 // ggml_compute_forward_lightning_indexer
 
 void ggml_compute_forward_lightning_indexer(

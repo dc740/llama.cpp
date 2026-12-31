@@ -13,6 +13,149 @@
 #include <utility>
 
 
+// GGML_OP_ATTN_KVBITS
+struct test_attn_kvbits : public test_case {
+    const ggml_type type_kv;
+    const ggml_type type_codec;
+    const ggml_type type_mask;
+    const int64_t d;
+    const int64_t n_token;
+    const int64_t n_head;
+    const int64_t n_head_kv;
+    const int64_t n_kv;
+    const int64_t n_stream;
+    const int64_t r_layer;
+    const int64_t stride;
+    const int64_t n_code_rows;
+    const int32_t n_coded0;
+    const int32_t n_coded1;
+
+    test_attn_kvbits(ggml_type type_kv = GGML_TYPE_F32, ggml_type type_codec = GGML_TYPE_F16, ggml_type type_mask = GGML_TYPE_F16,
+            int64_t d = 64, int64_t n_token = 5, int64_t n_head = 4, int64_t n_head_kv = 2,
+            int64_t n_kv = 7, int64_t n_stream = 2, int64_t r_layer = 32, int64_t stride = 24,
+            int64_t n_code_rows = 8, int32_t n_coded0 = 2, int32_t n_coded1 = 3)
+        : type_kv(type_kv), type_codec(type_codec), type_mask(type_mask), d(d), n_token(n_token), n_head(n_head), n_head_kv(n_head_kv),
+          n_kv(n_kv), n_stream(n_stream), r_layer(r_layer), stride(stride), n_code_rows(n_code_rows), n_coded0(n_coded0), n_coded1(n_coded1) {
+        GGML_ASSERT(n_head%n_head_kv == 0);
+        GGML_ASSERT(stride >= r_layer/2);
+        GGML_ASSERT(n_code_rows >= n_coded0 + n_coded1);
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR10(type_kv, type_codec, type_mask, d, n_token, n_head, n_head_kv, n_kv, n_stream, r_layer);
+    }
+
+    int64_t n_meta() const {
+        return std::max<int64_t>(n_token, 2 + std::max(n_coded0, n_coded1));
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q         = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, n_token, n_head, 1);
+        ggml_tensor * k         = ggml_new_tensor_4d(ctx, type_kv, d, n_kv, n_head_kv, n_stream);
+        ggml_tensor * v         = ggml_new_tensor_4d(ctx, type_kv, d, n_kv, n_head_kv, n_stream);
+        ggml_tensor * mask      = ggml_new_tensor_4d(ctx, type_mask, n_kv, n_token, 1, 1);
+        ggml_tensor * codes     = ggml_new_tensor_2d(ctx, GGML_TYPE_I8, stride, n_code_rows);
+        ggml_tensor * code_meta = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_meta(), 3);
+        ggml_tensor * wk        = ggml_new_tensor_3d(ctx, type_codec, r_layer, d, n_head_kv);
+        ggml_tensor * wv        = ggml_new_tensor_3d(ctx, type_codec, d, r_layer, n_head_kv);
+        ggml_tensor * params    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 2*n_head_kv + 2 + 2*n_head_kv*d);
+        ggml_tensor * byte_idx  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, r_layer/2);
+
+        ggml_set_name(q,         "q");
+        ggml_set_name(k,         "k");
+        ggml_set_name(v,         "v");
+        ggml_set_name(mask,      "mask");
+        ggml_set_name(codes,     "codes");
+        ggml_set_name(code_meta, "code_meta");
+        ggml_set_name(wk,        "wk");
+        ggml_set_name(wv,        "wv");
+        ggml_set_name(params,    "params");
+        ggml_set_name(byte_idx,  "byte_idx");
+
+        ggml_tensor * out = ggml_attn_kvbits(ctx, q, k, v, mask, codes, code_meta, wk, wv, params, byte_idx);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(1234);
+
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "q") == 0 || strcmp(t->name, "k") == 0 || strcmp(t->name, "v") == 0) {
+                init_tensor_uniform(t, -0.5f, 0.5f);
+            } else if (strcmp(t->name, "wk") == 0 || strcmp(t->name, "wv") == 0) {
+                init_tensor_uniform(t, -0.1f, 0.1f);
+            } else if (strcmp(t->name, "mask") == 0) {
+                std::vector<float> data(n_kv*n_token);
+                const int64_t n_tok0 = (n_token + 1)/2;
+                for (int64_t token = 0; token < n_token; ++token) {
+                    const int64_t pos = token < n_tok0 ? token : token - n_tok0;
+                    for (int64_t row = 0; row < n_kv; ++row) {
+                        data[token*n_kv + row] = row <= pos ? 0.0f : -INFINITY;
+                    }
+                }
+                if (type_mask == GGML_TYPE_F16) {
+                    std::vector<ggml_fp16_t> data16(data.size());
+                    for (size_t i = 0; i < data.size(); ++i) {
+                        data16[i] = ggml_fp32_to_fp16(data[i]);
+                    }
+                    ggml_backend_tensor_set(t, data16.data(), 0, data16.size()*sizeof(ggml_fp16_t));
+                } else {
+                    ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+                }
+            } else if (strcmp(t->name, "codes") == 0) {
+                std::vector<uint8_t> data(stride*n_code_rows);
+                for (auto & x : data) {
+                    x = (uint8_t) rng();
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size());
+            } else if (strcmp(t->name, "code_meta") == 0) {
+                std::vector<int32_t> data(n_meta()*3, -1);
+                const int64_t n_tok0 = (n_token + 1)/2;
+                for (int64_t token = 0; token < n_token; ++token) {
+                    data[token] = token < n_tok0 ? 0 : 1;
+                }
+
+                const int32_t stream1 = n_stream > 1 ? 1 : 0;
+                const int32_t n_coded[2] = { n_coded0, n_coded1 };
+                const int32_t streams[2] = { 0, stream1 };
+                int32_t row0 = 0;
+                for (int32_t s = 0; s < 2; ++s) {
+                    int32_t * col = data.data() + (1 + s)*n_meta();
+                    col[0] = streams[s];
+                    col[1] = n_coded[s];
+                    for (int32_t i = 0; i < n_coded[s]; ++i) {
+                        col[2 + i] = row0++;
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "params") == 0) {
+                std::vector<float> data(2*n_head_kv + 2 + 2*n_head_kv*d);
+                std::uniform_real_distribution<float> dist(-0.2f, 0.2f);
+                for (int64_t h = 0; h < n_head_kv; ++h) {
+                    data[h]               = 0.8f + 0.1f*h;
+                    data[n_head_kv + h]   = 1.1f - 0.1f*h;
+                }
+                data[2*n_head_kv]     = 1.3f;
+                data[2*n_head_kv + 1] = 0.7f;
+                for (size_t i = 2*n_head_kv + 2; i < data.size(); ++i) {
+                    data[i] = dist(rng);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+            } else if (strcmp(t->name, "byte_idx") == 0) {
+                std::vector<int32_t> data(r_layer/2);
+                const int64_t start = stride - r_layer/4;
+                for (int64_t i = 0; i < r_layer/2; ++i) {
+                    data[i] = (int32_t) ((start + i)%stride);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_SOFT_MAX
 struct test_soft_max : public test_case {
     const ggml_type type;
@@ -1265,6 +1408,11 @@ bool run_fa_vec_slice(ggml_backend_t backend, ggml_backend_t backend_cpu, const 
 
 void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cases) {
     std::default_random_engine rng(0);
+
+    test_cases.emplace_back(new test_attn_kvbits());
+    test_cases.emplace_back(new test_attn_kvbits(GGML_TYPE_Q8_0, GGML_TYPE_F16, GGML_TYPE_F32));
+    test_cases.emplace_back(new test_attn_kvbits(GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_F16,
+        32, 3, 2, 1, 5, 1, 16, 12, 4, 0, 0));
 
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         // blocks with extra cells and scores (k-pool)

@@ -3046,6 +3046,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_kvbits_encode(params, tensor);
             } break;
+        case GGML_OP_ATTN_KVBITS:
+            {
+                ggml_compute_forward_attn_kvbits(params, tensor);
+            } break;
         case GGML_OP_LIGHTNING_INDEXER:
             {
                 ggml_compute_forward_lightning_indexer(params, tensor);
@@ -3409,6 +3413,10 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_KVBITS_ENCODE:
             {
                 n_tasks = MIN(n_threads, node->src[0]->ne[1]);
+            } break;
+        case GGML_OP_ATTN_KVBITS:
+            {
+                n_tasks = MIN(n_threads, node->src[0]->ne[1]*node->src[0]->ne[2]);
             } break;
         case GGML_OP_RWKV_WKV6:
         case GGML_OP_GATED_LINEAR_ATTN:
@@ -4020,6 +4028,11 @@ struct ggml_cplan ggml_graph_plan(
                     {
                         // per-thread shared-code accumulator plus one layer output row
                         cur += sizeof(float)*(node->src[4]->ne[0] + node->src[1]->ne[0] + CACHE_LINE_SIZE_F32)*n_tasks;
+                    } break;
+                case GGML_OP_ATTN_KVBITS:
+                    {
+                        // per-thread query fold, unpacked row, coded accumulator, and one exact K/V row
+                        cur += sizeof(float)*(3*node->src[6]->ne[0] + 2*node->src[0]->ne[0] + CACHE_LINE_SIZE_F32)*n_tasks;
                     } break;
                 case GGML_OP_LIGHTNING_INDEXER:
                     {

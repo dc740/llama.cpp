@@ -1154,9 +1154,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 
     "KVBITS_ENCODE",
+    "ATTN_KVBITS",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1273,9 +1274,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 
     "kvbits_encode(x, ef, var_idx, codes)",
+    "attn_kvbits(q, k, v, codes)",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6808,6 +6810,86 @@ struct ggml_tensor * ggml_kvbits_encode(
     result->src[4] = e_bias;
     result->src[5] = dst_idxs;
     result->src[6] = codes;
+
+    return result;
+}
+
+// ggml_attn_kvbits
+
+struct ggml_tensor * ggml_attn_kvbits(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * mask,
+        struct ggml_tensor  * codes,
+        struct ggml_tensor  * code_meta,
+        struct ggml_tensor  * wk,
+        struct ggml_tensor  * wv,
+        struct ggml_tensor  * params,
+        struct ggml_tensor  * byte_idx) {
+    GGML_ASSERT(q->type == GGML_TYPE_F32);
+    GGML_ASSERT(codes->type == GGML_TYPE_I8);
+    GGML_ASSERT(code_meta->type == GGML_TYPE_I32);
+    GGML_ASSERT(wk->type == GGML_TYPE_F16 || wk->type == GGML_TYPE_F32);
+    GGML_ASSERT(wv->type == GGML_TYPE_F16 || wv->type == GGML_TYPE_F32);
+    GGML_ASSERT(params->type == GGML_TYPE_F32);
+    GGML_ASSERT(byte_idx->type == GGML_TYPE_I32);
+
+    const int64_t d         = q->ne[0];
+    const int64_t n_token   = q->ne[1];
+    const int64_t n_head    = q->ne[2];
+    const int64_t n_head_kv = k->ne[2];
+    const int64_t r_layer   = wk->ne[0];
+
+    GGML_ASSERT(q->ne[3] == 1);
+    GGML_ASSERT(n_head%n_head_kv == 0);
+    GGML_ASSERT(k->ne[0] == d);
+    GGML_ASSERT(v->ne[0] == d);
+    GGML_ASSERT(v->ne[1] == k->ne[1]);
+    GGML_ASSERT(v->ne[2] == n_head_kv);
+    GGML_ASSERT(v->ne[3] == k->ne[3]);
+    GGML_ASSERT(wk->ne[1] == d);
+    GGML_ASSERT(wk->ne[2] == n_head_kv);
+    GGML_ASSERT(wk->ne[3] == 1);
+    GGML_ASSERT(wv->ne[0] == d);
+    GGML_ASSERT(wv->ne[1] == r_layer);
+    GGML_ASSERT(wv->ne[2] == n_head_kv);
+    GGML_ASSERT(wv->ne[3] == 1);
+    GGML_ASSERT(r_layer > 0 && r_layer%2 == 0);
+    GGML_ASSERT(codes->ne[0] >= r_layer/2);
+    GGML_ASSERT(ggml_is_matrix(codes));
+    GGML_ASSERT(ggml_is_contiguous(codes));
+    GGML_ASSERT(ggml_is_matrix(code_meta));
+    GGML_ASSERT(code_meta->ne[0] >= n_token);
+    GGML_ASSERT(code_meta->ne[1] >= 2);
+    GGML_ASSERT(ggml_is_vector(params));
+    GGML_ASSERT(params->ne[0] == 2*n_head_kv + 2 + 2*n_head_kv*d);
+    GGML_ASSERT(ggml_is_vector(byte_idx));
+    GGML_ASSERT(byte_idx->ne[0] == r_layer/2);
+
+    if (mask) {
+        GGML_ASSERT(mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_F32);
+        GGML_ASSERT(mask->ne[0] == k->ne[1]);
+        GGML_ASSERT(mask->ne[1] == n_token);
+        GGML_ASSERT(mask->ne[2] == 1);
+        GGML_ASSERT(mask->ne[3] == 1);
+    }
+
+    const int64_t ne[4] = { d, n_head, n_token, 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+
+    result->op     = GGML_OP_ATTN_KVBITS;
+    result->src[0] = q;
+    result->src[1] = k;
+    result->src[2] = v;
+    result->src[3] = mask;
+    result->src[4] = codes;
+    result->src[5] = code_meta;
+    result->src[6] = wk;
+    result->src[7] = wv;
+    result->src[8] = params;
+    result->src[9] = byte_idx;
 
     return result;
 }

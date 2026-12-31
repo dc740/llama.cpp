@@ -1054,6 +1054,7 @@ test_group test_op_group(ggml_op op) {
             return TEST_GROUP_CONV;
         case GGML_OP_FLASH_ATTN_EXT:
         case GGML_OP_FLASH_ATTN_BACK:
+        case GGML_OP_ATTN_KVBITS:
         case GGML_OP_SOFT_MAX:
         case GGML_OP_SOFT_MAX_BACK:
         case GGML_OP_ROPE:

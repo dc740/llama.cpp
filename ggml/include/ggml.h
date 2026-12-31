@@ -444,6 +444,7 @@ extern "C" {
         GGML_OP_SIGMOID_BACK,
 
         GGML_OP_KVBITS_ENCODE,
+        GGML_OP_ATTN_KVBITS,
 
         GGML_OP_COUNT,
     };
@@ -2579,6 +2580,41 @@ extern "C" {
             struct ggml_tensor  * codes,
             int32_t               flush_block,
             int32_t               levels);
+
+    // KVBits fused coded+exact attention. The NoPE mean term scale2*q.mu is folded into ck_eff.
+    //   q:        [d, n_token, n_head, 1] f32
+    //   k/v:      [d, n_kv, n_head_kv, n_stream] exact cache rows in logical flash layout
+    //   mask:     [n_kv, n_token, 1, 1] f16/f32 additive exact-row mask, or NULL
+    //   codes:    [stride, n_code_rows] i8 packed rows, contiguous
+    //   code_meta: [n_meta, 1 + n_seq] i32 coded-row metadata (see below)
+    //   wk:       [r_layer, d, n_head_kv] f16/f32
+    //   wv:       [d, r_layer, n_head_kv] f16/f32
+    //   params:   [2*n_head_kv + 2 + 2*n_head_kv*d] f32
+    //   byte_idx: [r_layer/2] i32 byte indices of the layer slice in one packed code row
+    //   result:   [d, n_head, n_token, 1] f32
+    //
+    // params layout:
+    //   [0, n_head_kv): wk peak scales
+    //   [n_head_kv, 2*n_head_kv): wv peak scales
+    //   [2*n_head_kv], [2*n_head_kv + 1]: exact K/V cache descaling factors
+    //   then ck_eff and cv, each flattened as [d, n_head_kv] with d fastest
+    //
+    // code_meta column 0 holds the sequence-column index of each query token in rows [0, n_token).
+    // In column 1 + s, row 0 is the exact cache stream, row 1 is n_coded, and rows 2 + t are
+    // global row indices in codes. Unused entries are -1. Tokens of one sequence attend to all coded
+    // rows in that sequence column; exact-row causality and sequence visibility come only from mask.
+    GGML_API struct ggml_tensor * ggml_attn_kvbits(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * codes,
+            struct ggml_tensor  * code_meta,
+            struct ggml_tensor  * wk,
+            struct ggml_tensor  * wv,
+            struct ggml_tensor  * params,
+            struct ggml_tensor  * byte_idx);
 
     // DeepSeek V4 hyper-connections (ref. https://arxiv.org/pdf/2512.24880)
     // In short these operations are replacements for the original residual connection (x = transformer(x) + x)
