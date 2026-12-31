@@ -70,6 +70,7 @@ struct llama_hparams_kvbits {
     uint32_t n_codec     = 0;
 
     std::bitset<LLAMA_MAX_LAYERS> is_codec;
+    std::array<int32_t, LLAMA_MAX_LAYERS> codec_layers = {};
 };
 
 struct llama_hparams {
