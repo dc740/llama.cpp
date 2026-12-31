@@ -400,6 +400,7 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
                     hparams.kvbits.flush_block, hparams.kvbits.levels);
 
             ggml_set_name(encoded, "kvbits_encode");
+            inp_attn_kvbits->kvbits_codes = encoded;
             ggml_build_forward_expand(gf, encoded);
         }
     }

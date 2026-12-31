@@ -644,6 +644,10 @@ public:
     ggml_tensor * kvbits_v_src_idxs = nullptr; // I32 [n_encode] or [n_encode*n_embd_v_gqa]
     ggml_tensor * kvbits_dst_idxs   = nullptr; // I64 [n_encode]
 
+    ggml_tensor * kvbits_code_meta  = nullptr; // I32 [n_meta, 1 + n_seq_max]
+    ggml_tensor * kvbits_attn_mask  = nullptr; // F16/F32 [n_kv, n_tokens, 1, 1]
+    ggml_tensor * kvbits_codes      = nullptr; // code storage or the encode node when this graph has one
+
     llm_attn_mask self_attn_mask;
     llm_attn_mask self_attn_mask_swa;
 

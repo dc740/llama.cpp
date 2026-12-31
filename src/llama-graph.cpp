@@ -998,6 +998,80 @@ void llm_graph_input_attn_kv_kvbits::set_input(const llama_ubatch * ubatch) {
         GGML_ASSERT(kvbits_dst_idxs->ne[0] == (int64_t) plan.dst_rows.size());
         ggml_backend_tensor_set(kvbits_dst_idxs, plan.dst_rows.data(), 0, plan.dst_rows.size()*sizeof(int64_t));
     }
+
+    if (kvbits_attn_mask && kvbits_attn_mask->buffer) {
+        llm_attn_mask flat_mask;
+        flat_mask.raw  = kvbits_attn_mask;
+        flat_mask.n_kv = (uint32_t) kvbits_attn_mask->ne[0];
+
+        mctx->get_base()->set_input_attn_mask(flat_mask, ubatch, cparams.causal_attn);
+
+        // coded positions can still occupy exact cells until those cells are reused; the coded row is authoritative
+        const int64_t n_kv  = kvbits_attn_mask->ne[0];
+        const auto * kv_mem = mctx->get_kv();
+        const auto * kv_base_mem = kv_mem->get_base();
+
+        for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+            const llama_seq_id seq_id = ubatch->seq_id[i][0];
+            const auto & cells = kv_base_mem->get_cells(seq_id);
+
+            for (int64_t j = 0; j < n_kv && j < (int64_t) cells.size(); ++j) {
+                if (cells.is_empty((uint32_t) j) || !cells.seq_has((uint32_t) j, seq_id) ||
+                        !kv_mem->is_coded(seq_id, cells.pos_get((uint32_t) j))) {
+                    continue;
+                }
+
+                const int64_t idx = i*n_kv + j;
+                if (kvbits_attn_mask->type == GGML_TYPE_F16) {
+                    ((ggml_fp16_t *) kvbits_attn_mask->data)[idx] = llama_cast<ggml_fp16_t>(-INFINITY);
+                } else {
+                    ((float *) kvbits_attn_mask->data)[idx] = -INFINITY;
+                }
+            }
+        }
+    }
+
+    if (kvbits_code_meta && kvbits_code_meta->buffer) {
+        GGML_ASSERT(ggml_backend_buffer_is_host(kvbits_code_meta->buffer));
+
+        const int64_t nr = kvbits_code_meta->ne[0];
+        int32_t * data = (int32_t *) kvbits_code_meta->data;
+
+        for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+            if (ubatch->n_seq_id[i] != 1) {
+                GGML_ABORT("kvbits fused attention does not support coupled sequences");
+            }
+
+            const llama_seq_id seq_id = ubatch->seq_id[i][0];
+            GGML_ASSERT(seq_id >= 0);
+
+            const int32_t seq_col = ubatch->seq_idx[seq_id];
+            GGML_ASSERT(seq_col >= 0 && seq_col < (int32_t) ubatch->n_seqs_unq);
+
+            data[i] = seq_col;
+        }
+
+        const auto * kv_base = mctx->get_base();
+        const uint32_t stream0 = kv_base->get_stream_base();
+        const uint32_t nstream = kv_base->get_stream_count();
+
+        for (uint32_t s = 0; s < ubatch->n_seqs_unq; ++s) {
+            const llama_seq_id seq_id = ubatch->seq_id_unq[s];
+            const int64_t col = 1 + s;
+
+            const uint32_t stream_abs = mctx->get_kv()->get_base()->get_stream(seq_id);
+            GGML_ASSERT(stream_abs >= stream0 && stream_abs < stream0 + nstream);
+
+            const uint32_t n_coded = mctx->get_kv()->get_n_coded(seq_id);
+            GGML_ASSERT((int64_t) n_coded + 2 <= nr);
+
+            int32_t * dst = data + col*nr;
+            dst[0] = (int32_t) (stream_abs - stream0);
+            dst[1] = (int32_t) n_coded;
+
+            mctx->get_kv()->get_coded_rows(seq_id, dst + 2);
+        }
+    }
 }
 
 bool llm_graph_input_attn_kv_kvbits::can_reuse(const llm_graph_params & params) {
@@ -1041,6 +1115,19 @@ bool llm_graph_input_attn_kv_kvbits::can_reuse(const llm_graph_params & params) 
         res &= kvbits_k_src_idxs->ne[0] == n_encode;
         res &= kvbits_v_src_idxs->ne[0] == n_v;
         res &= kvbits_dst_idxs->ne[0]   == n_encode;
+    }
+
+    if (kvbits_code_meta) {
+        const int64_t n_meta = std::max<int64_t>(params.ubatch.n_tokens, (int64_t) mctx->get_kv()->get_n_code_rows_per_seq() + 2);
+        res &= kvbits_code_meta->ne[0] == n_meta;
+        res &= kvbits_code_meta->ne[1] == 1 + mctx->get_kv()->get_n_seq_max();
+    }
+
+    if (kvbits_attn_mask) {
+        res &= kvbits_attn_mask->ne[0] == mctx->get_base()->get_n_kv();
+        res &= kvbits_attn_mask->ne[1] == params.ubatch.n_tokens;
+        res &= kvbits_attn_mask->ne[2] == 1;
+        res &= kvbits_attn_mask->ne[3] == 1;
     }
 
     return res;
@@ -4224,6 +4311,117 @@ ggml_tensor * llm_graph_context::build_attn(
     return build_attn_iswa_impl(*this, inp, wo, wo_b, q_cur, k_cur, v_cur, kq_mask, kv_rows, sinks, v_mla, kq_scale, il, kq_b, nullptr);
 }
 
+static ggml_tensor * build_attn_kvbits_impl(
+        const llm_graph_context & gctx,
+        llm_graph_input_attn_kv_kvbits * inp,
+        ggml_tensor * wo,
+        ggml_tensor * wo_b,
+        ggml_tensor * q_cur,
+        ggml_tensor * k_cur,
+        ggml_tensor * v_cur,
+            int       il) {
+    ggml_context * ctx0 = gctx.ctx0;
+    ggml_cgraph  * gf   = gctx.gf;
+
+    const auto * mctx_cur = inp->mctx->get_base();
+
+    ggml_tensor * k_rot = inp->self_k_rot[il];
+    ggml_tensor * v_rot = inp->self_v_rot[il];
+
+    if (k_rot) {
+        q_cur = llama_mul_mat_hadamard(ctx0, q_cur, k_rot);
+        k_cur = llama_mul_mat_hadamard(ctx0, k_cur, k_rot);
+    }
+    if (v_rot) {
+        v_cur = llama_mul_mat_hadamard(ctx0, v_cur, v_rot);
+    }
+
+    build_attn_scale_kv_inputs(ctx0, mctx_cur, k_cur, v_cur, il);
+
+    ggml_build_forward_expand(gf, q_cur);
+    ggml_build_forward_expand(gf, k_cur);
+    ggml_build_forward_expand(gf, v_cur);
+
+    ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, inp->get_k_idxs(), il));
+    ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, inp->get_v_idxs(), il));
+
+    ggml_tensor * q = ggml_permute(ctx0, q_cur, 0, 2, 1, 3);
+    ggml_tensor * k = mctx_cur->get_k(ctx0, il);
+    ggml_tensor * v = mctx_cur->get_v(ctx0, il);
+
+    const bool v_trans = v->nb[1] > v->nb[2];
+
+    k = ggml_permute(ctx0, k, 0, 2, 1, 3);
+    v = ggml_permute(ctx0, v, 0, 2, 1, 3);
+    if (v_trans) {
+        v = ggml_transpose(ctx0, v);
+    }
+
+    const auto & kb = gctx.model.layers[il].kvbits;
+    const auto * kv_mem = inp->mctx->get_kv();
+
+    ggml_tensor * wk = kv_mem->get_wk_rot(il);
+    ggml_tensor * wv = kv_mem->get_wv_rot(il);
+    ggml_tensor * ck = kv_mem->get_ck_rot(il);
+    ggml_tensor * cv = kv_mem->get_cv_rot(il);
+    ggml_tensor * mu = kv_mem->get_mu_rot(il);
+
+    if (!wk) wk = kb.wk;
+    if (!wv) wv = kb.wv;
+    if (!ck) ck = kb.ck;
+    if (!cv) cv = kb.cv;
+    if (!mu) mu = kb.mu;
+
+    const int64_t d = q_cur->ne[0];
+
+    const float scale2 = 1.4426950408889634f/sqrtf((float) d);
+
+    ggml_tensor * unit = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, 1), 1.0f);
+    ggml_tensor * k_scale = mctx_cur->get_k_scale(il);
+    ggml_tensor * v_scale = mctx_cur->get_v_scale(il);
+    if (!k_scale) {
+        k_scale = unit;
+    }
+    if (!v_scale) {
+        v_scale = unit;
+    }
+
+    ggml_tensor * ck_eff = ggml_add(ctx0, ck, ggml_scale(ctx0, mu, scale2));
+    ck_eff = ggml_reshape_1d(ctx0, ck_eff, ggml_nelements(ck_eff));
+
+    cv = ggml_reshape_1d(ctx0, cv, ggml_nelements(cv));
+
+    ggml_tensor * params = ggml_concat(ctx0, kb.wk_peak, kb.wv_peak, 0);
+    params = ggml_concat(ctx0, params, k_scale, 0);
+    params = ggml_concat(ctx0, params, v_scale, 0);
+    params = ggml_concat(ctx0, params, ck_eff, 0);
+    params = ggml_concat(ctx0, params, cv,     0);
+
+    ggml_tensor * cur = ggml_attn_kvbits(ctx0, q, k, v, inp->kvbits_attn_mask,
+            inp->kvbits_codes, inp->kvbits_code_meta, wk, wv, params, kb.byte_idx);
+    ggml_set_name(cur, "kvbits_attn");
+
+    cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]);
+
+    if (v_rot) {
+        cur = llama_mul_mat_hadamard(ctx0, cur, v_rot);
+    }
+
+    gctx.cb(cur, "kqv_out", il);
+
+    ggml_build_forward_expand(gf, cur);
+
+    if (wo) {
+        cur = gctx.build_lora_mm(wo, cur);
+    }
+
+    if (wo_b) {
+        cur = ggml_add(ctx0, cur, wo_b);
+    }
+
+    return cur;
+}
+
 ggml_tensor * llm_graph_context::build_attn(
         llm_graph_input_attn_kv_kvbits * inp,
         ggml_tensor * wo,
@@ -4237,6 +4435,23 @@ ggml_tensor * llm_graph_context::build_attn(
             float     kq_scale,
             int       il) const {
     const bool is_swa = hparams.is_swa(il);
+
+    if (!is_swa && hparams.kvbits.is_codec[il] && k_cur && v_cur && !cparams.training &&
+            kq_b == nullptr && sinks == nullptr && v_mla == nullptr &&
+            inp->kvbits_codes && inp->kvbits_code_meta && inp->kvbits_attn_mask) {
+        const auto * kv_mem = inp->mctx->get_kv();
+        const float kq_scale_ref = 1.0f/sqrtf((float) hparams.kvbits.d);
+
+        const bool rot_ok =
+            (inp->self_k_rot[il] == nullptr || (kv_mem->get_wk_rot(il) && kv_mem->get_ck_rot(il) && kv_mem->get_mu_rot(il))) &&
+            (inp->self_v_rot[il] == nullptr || (kv_mem->get_wv_rot(il) && kv_mem->get_cv_rot(il)));
+
+        if (!rot_ok || fabsf(kq_scale - kq_scale_ref) >= 1e-6f) {
+            GGML_ABORT("kvbits fused attention layout unsupported");
+        }
+
+        return build_attn_kvbits_impl(*this, inp, wo, wo_b, q_cur, k_cur, v_cur, il);
+    }
 
     const auto & kq_mask = is_swa ? inp->self_attn_mask_swa.raw  : inp->self_attn_mask.raw;
     const auto & kv_rows = is_swa ? inp->self_attn_mask_swa.rows : inp->self_attn_mask.rows;
@@ -4505,6 +4720,21 @@ llm_graph_input_attn_kv_kvbits * llm_graph_context::build_attn_inp_kv_kvbits() c
 
     inp->self_k_rot_swa = mctx_cur->get_swa()->get_k_rot();
     inp->self_v_rot_swa = mctx_cur->get_swa()->get_v_rot();
+
+    inp->kvbits_codes = mctx_cur->get_code_state()->get_codes();
+
+    {
+        const int64_t n_meta = std::max<int64_t>(ubatch.n_tokens, (int64_t) mctx_cur->get_kv()->get_n_code_rows_per_seq() + 2);
+
+        inp->kvbits_code_meta = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_meta, 1 + mctx_cur->get_kv()->get_n_seq_max());
+        ggml_set_input(inp->kvbits_code_meta);
+        ggml_set_name(inp->kvbits_code_meta, "kvbits_attn_code_meta");
+
+        const auto type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+        inp->kvbits_attn_mask = ggml_new_tensor_4d(ctx0, type_mask, mctx_cur->get_base()->get_n_kv(), ubatch.n_tokens, 1, 1);
+        ggml_set_input(inp->kvbits_attn_mask);
+        ggml_set_name(inp->kvbits_attn_mask, "kvbits_attn_kq_mask");
+    }
 
     const auto & plan = mctx_cur->get_encode_plan();
     if (!plan.empty()) {
