@@ -1411,6 +1411,7 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
 
     test_cases.emplace_back(new test_attn_kvbits());
     test_cases.emplace_back(new test_attn_kvbits(GGML_TYPE_Q8_0, GGML_TYPE_F16, GGML_TYPE_F32));
+    test_cases.emplace_back(new test_attn_kvbits(GGML_TYPE_Q4_0, GGML_TYPE_F16, GGML_TYPE_F32));
     test_cases.emplace_back(new test_attn_kvbits(GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_F16,
         32, 3, 2, 1, 5, 1, 16, 12, 4, 0, 0));
 

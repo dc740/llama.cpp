@@ -91,6 +91,8 @@ struct attn_case {
     ggml_tensor * params = nullptr;
     ggml_tensor * byte_idx = nullptr;
     ggml_tensor * out = nullptr;
+    bool cache_layout = false;
+    int64_t kv_capacity = 0;
 
     ~attn_case() {
         if (ctx) {
@@ -115,6 +117,8 @@ struct attn_shape {
     ggml_type w_type;
     ggml_type mask_type;
     bool use_mask;
+    bool cache_layout = false;
+    int64_t kv_capacity = 0;
 };
 
 static int64_t n_attn_params(int64_t n_head_kv, int64_t d) {
@@ -130,10 +134,26 @@ static attn_case make_attn_case(const attn_shape & shape, bool no_alloc = false)
 
     attn_case res;
     res.ctx = ggml_init(params);
+    res.cache_layout = shape.cache_layout;
+    res.kv_capacity  = shape.kv_capacity != 0 ? shape.kv_capacity : shape.n_kv;
+
+    const int64_t kv_alloc = shape.cache_layout ? res.kv_capacity : shape.n_kv;
 
     res.q        = ggml_new_tensor_4d(res.ctx, GGML_TYPE_F32, shape.d, shape.n_token, shape.n_head, 1);
-    res.k        = ggml_new_tensor_4d(res.ctx, shape.kv_type, shape.d, shape.n_kv, shape.n_head_kv, shape.n_stream);
-    res.v        = ggml_new_tensor_4d(res.ctx, shape.kv_type, shape.d, shape.n_kv, shape.n_head_kv, shape.n_stream);
+    res.k        = ggml_new_tensor_4d(res.ctx, shape.kv_type, shape.d, kv_alloc, shape.n_head_kv, shape.n_stream);
+    res.v        = ggml_new_tensor_4d(res.ctx, shape.kv_type, shape.d, kv_alloc, shape.n_head_kv, shape.n_stream);
+
+    if (shape.cache_layout) {
+        // Match the physical layout of llama_kv_cache: rows are n_embd_gqa wide,
+        // heads are offsets within each row, and stream strides use the full capacity.
+        for (ggml_tensor * t : { res.k, res.v }) {
+            t->ne[1] = shape.n_kv;
+            t->nb[1] = ggml_row_size(t->type, shape.d*shape.n_head_kv);
+            t->nb[2] = ggml_row_size(t->type, shape.d);
+            t->nb[3] = ggml_row_size(t->type, shape.d*shape.n_head_kv*kv_alloc);
+        }
+    }
+
     res.mask     = shape.use_mask ? ggml_new_tensor_4d(res.ctx, shape.mask_type, shape.n_kv, shape.n_token, 1, 1) : nullptr;
     res.codes    = ggml_new_tensor_2d(res.ctx, GGML_TYPE_I8, shape.stride, shape.n_code_rows);
     res.meta     = ggml_new_tensor_2d(res.ctx, GGML_TYPE_I32, shape.n_meta, 1 + shape.n_seq);
@@ -333,6 +353,7 @@ static attn_shape shape_from_case(const attn_case & tc) {
         tc.q->ne[0], tc.q->ne[1], tc.q->ne[2], tc.k->ne[2], tc.k->ne[1], tc.k->ne[3],
         tc.wk->ne[0], tc.codes->ne[0], tc.codes->ne[1], tc.meta->ne[1] - 1, tc.meta->ne[0],
         tc.k->type, tc.wk->type, tc.mask ? tc.mask->type : GGML_TYPE_F32, tc.mask != nullptr,
+        tc.cache_layout, tc.kv_capacity,
     };
 }
 
@@ -625,6 +646,35 @@ static bool test_multi_sequence() {
     }
 
     return run_attn_case("multiple sequences and streams, ungrouped tokens", tc);
+}
+
+static bool test_cache_layout() {
+    const int64_t n_token = 4;
+    attn_shape shape = { 32, n_token, 4, 2, 7, 2, 24, 32, 24, 2, 32,
+        GGML_TYPE_F16, GGML_TYPE_F16, GGML_TYPE_F16, true, true, 11 };
+    attn_case tc = make_attn_case(shape);
+
+    fill_random_common(tc, 4567, 1.05f, 1.20f);
+
+    std::vector<int32_t> byte_idx;
+    make_byte_indices(byte_idx, shape.stride, shape.r_layer/2, 4, 27);
+    memcpy(tc.byte_idx->data, byte_idx.data(), byte_idx.size()*sizeof(int32_t));
+
+    synth_meta meta = {
+        /*.token_seq =*/ { 0, 1, 0, 1 },
+        /*.stream    =*/ { 0, 1 },
+        /*.rows      =*/ {{ 2, 8, 1, 13 }, { 5, 0, 11, 3, 17 }},
+    };
+    fill_meta(tc.meta, meta);
+
+    const int pos[4] = { 4, 5, 5, 6 };
+    for (int64_t token = 0; token < n_token; ++token) {
+        for (int64_t row = 0; row < shape.n_kv; ++row) {
+            fill_mask(tc.mask, row, token, row <= pos[token] ? 0.0f : -INFINITY);
+        }
+    }
+
+    return run_attn_case("llama KV cache strided layout", tc, 2e-4f);
 }
 
 static bool test_f16_varied_geometry() {
@@ -988,6 +1038,7 @@ int main(int argc, char ** argv) {
     nfail += !test_ring_causal();
     nfail += !test_exact_only();
     nfail += !test_multi_sequence();
+    nfail += !test_cache_layout();
     nfail += !test_f16_varied_geometry();
     nfail += !test_rotation_invariance();
 
