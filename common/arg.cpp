@@ -2527,6 +2527,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_NO_HOST"));
     add_opt(common_arg(
+        {"--kvbits"},
+        "enable the kvbits compressed KV cache for models with a loaded codec shard\n"
+        "(pass the shard with --shard; without the shard this fails at load time)\n"
+        "(default: disabled)",
+        [](common_params & params) {
+            params.kvbits = true;
+        }
+    ).set_env("LLAMA_ARG_KVBITS"));
+    add_opt(common_arg(
         {"-ctk", "--cache-type-k"}, "TYPE",
         string_format(
             "KV cache data type for K\n"

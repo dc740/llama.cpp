@@ -289,7 +289,7 @@ void llama_model_muse_glimmer::load_arch_tensors(llama_model_loader &) {
 }
 
 llama_memory_i * llama_model_muse_glimmer::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
-    if (params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && hparams.kvbits.n_codec > 0) {
+    if (params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && hparams.kvbits.n_codec > 0 && cparams.kvbits) {
         GGML_ASSERT(hparams.swa_type != LLAMA_SWA_TYPE_NONE);
 
         LLAMA_LOG_INFO("%s: using kvbits KV cache memory\n", __func__);
@@ -331,7 +331,7 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
     cb(inpL, "embd_norm", -1);
 
     ggml_tensor * inp_pos = build_inp_pos();
-    const bool use_kvbits = hparams.kvbits.n_codec > 0 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT;
+    const bool use_kvbits = hparams.kvbits.n_codec > 0 && cparams.kvbits && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT;
     auto * inp_attn_iswa   = use_kvbits ? nullptr : build_attn_inp_kv_iswa();
     auto * inp_attn_kvbits = use_kvbits ? build_attn_inp_kv_kvbits() : nullptr;
     ggml_tensor * inp_out_ids = build_inp_out_ids();

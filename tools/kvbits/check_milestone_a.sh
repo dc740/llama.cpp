@@ -60,7 +60,19 @@ need 'llama_kv_cache_iswa: creating     SWA KV cache' "$NO_SHARD_LOG" 'fallback 
 reject 'using kvbits KV cache memory' "$NO_SHARD_LOG" 'kvbits memory without a shard'
 reject 'kvbits tensor' "$NO_SHARD_LOG" 'kvbits tensors without a shard'
 
-run_cli "$SHARD_LOG" --shard "$SHARD"
+SHARD_NOFLAG_LOG=$TMPDIR/shard-noflag.log
+run_cli "$SHARD_NOFLAG_LOG" --shard "$SHARD"
+reject 'using kvbits KV cache memory' "$SHARD_NOFLAG_LOG" 'kvbits memory with shard but no --kvbits flag'
+need 'llama_kv_cache_iswa: creating non-SWA KV cache' "$SHARD_NOFLAG_LOG" 'iswa fallback with shard but no flag'
+
+# --kvbits without a shard must fail closed at load time
+if "$LLAMA_CLI" -v --simple-io --fit off -m "$BASE" --ctx-size 256 -p a -n 1 --kvbits >"$TMPDIR/flag-noshard.log" 2>&1; then
+    echo "error: --kvbits without shard did not fail" >&2
+    exit 1
+fi
+need 'kvbits enabled but no kvbits codec tensors loaded' "$TMPDIR/flag-noshard.log" 'fail-closed error without shard'
+
+run_cli "$SHARD_LOG" --shard "$SHARD" --kvbits
 need 'appended extra GGUF shard' "$SHARD_LOG" 'extra shard registration'
 need 'load_arch_hparams: kvbits: 13 codec layers, r=512, r_layer=384, h_kv=2, d=128' "$SHARD_LOG" 'codec hparams'
 need 'kvbits tensor kvbits\.e_bias +f32 +512,' "$SHARD_LOG" 'global encoder bias shape and dtype'
